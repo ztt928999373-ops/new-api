@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source "$here/runner-acceptance-helpers.sh"
+source "$here/runner-acceptance-network.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
@@ -111,4 +112,94 @@ normalize_firewall iptables-v4 "$tmp/iptables.before" "$tmp/iptables.before.norm
 normalize_firewall iptables-v4 "$tmp/iptables.after" "$tmp/iptables.after.normalized"
 compare_files "$tmp/iptables.before.normalized" "$tmp/iptables.after.normalized" "$tmp/firewall.diff"
 [[ $diff_result == UNCHANGED ]]
+
+mkdir "$tmp/mock-bin"
+cat > "$tmp/mock-bin/mkdir" <<'EOF'
+#!/usr/bin/env bash
+if [[ $1 == -m ]]; then shift 2; fi
+exec /usr/bin/mkdir "$@"
+EOF
+cat > "$tmp/mock-bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+if [[ $1 == iptables-save && ${MOCK_IPTABLES_FAIL:-0} == 1 ]]; then exit 31; fi
+exec "$@"
+EOF
+cat > "$tmp/mock-bin/iptables-save" <<'EOF'
+#!/usr/bin/env bash
+printf '*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n'
+EOF
+cat > "$tmp/mock-bin/ip6tables-save" <<'EOF'
+#!/usr/bin/env bash
+printf '*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n'
+EOF
+cat > "$tmp/mock-bin/nft" <<'EOF'
+#!/usr/bin/env bash
+[[ ${MOCK_NFT_FAIL:-0} != 1 ]] || exit 32
+printf 'table inet filter { chain input { type filter hook input priority 0; policy accept; } }\n'
+EOF
+cat > "$tmp/mock-bin/sysctl" <<'EOF'
+#!/usr/bin/env bash
+printf '0\n'
+EOF
+cat > "$tmp/mock-bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'LoadState=loaded\nActiveState=inactive\n'
+EOF
+cat > "$tmp/mock-bin/ss" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "$tmp/mock-bin/sed" <<'EOF'
+#!/usr/bin/env bash
+[[ ${MOCK_SED_FAIL:-0} != 1 ]] || exit 33
+exec /usr/bin/sed "$@"
+EOF
+cat > "$tmp/mock-bin/docker" <<'EOF'
+#!/usr/bin/env bash
+case $1 in
+  --host) shift 2 ;;
+esac
+case $1 in
+  ps|network) exit 0 ;;
+  *) exit 40 ;;
+esac
+EOF
+chmod +x "$tmp/mock-bin/"*
+PATH="$tmp/mock-bin:$PATH"
+raw="$tmp/network-tests"
+GITHUB_RUN_ID=mock
+GITHUB_RUN_ATTEMPT=1
+mkdir -p "$raw"
+docker_local() { docker --host unix:///var/run/docker.sock "$@"; }
+record() { printf '%s\n' "$*"; }
+snapshot_output=$(snapshot_network_state good)
+grep -q '^NETWORK_TEST_RESOURCE_RESIDUE_AT_good=NONE$' <<< "$snapshot_output"
+grep -q '^NETWORK_STATE_SNAPSHOT=good$' <<< "$snapshot_output"
+snapshot_network_state good-after >/dev/null
+compare_output=$(compare_network_state good good-after)
+grep -q 'NETWORK_PHASE_good_TO_good-after_IPTABLES-V4=UNCHANGED' <<< "$compare_output"
+
+if snapshot_output=$(MOCK_IPTABLES_FAIL=1 snapshot_network_state iptables-failed 2>&1); then
+  echo 'iptables-save failure was accepted' >&2
+  exit 1
+fi
+! grep -Eq 'NETWORK_TEST_RESOURCE_RESIDUE|NETWORK_STATE_SNAPSHOT' <<< "$snapshot_output"
+[[ ! -e $raw/network-iptables-failed/.complete ]]
+if snapshot_output=$(MOCK_NFT_FAIL=1 snapshot_network_state nft-failed 2>&1); then
+  echo 'nft failure was accepted' >&2
+  exit 1
+fi
+! grep -Eq 'NETWORK_TEST_RESOURCE_RESIDUE|NETWORK_STATE_SNAPSHOT' <<< "$snapshot_output"
+[[ ! -e $raw/network-nft-failed/.complete ]]
+
+rm "$raw/network-good-after/nft"
+if compare_network_state good good-after >/dev/null 2>&1; then
+  echo 'comparison accepted an incomplete snapshot' >&2
+  exit 1
+fi
+snapshot_network_state unreadable-source >/dev/null
+if MOCK_SED_FAIL=1 compare_network_state good unreadable-source >/dev/null 2>&1; then
+  echo 'comparison accepted a snapshot read/normalization failure' >&2
+  exit 1
+fi
 echo "RUNNER_ACCEPTANCE_HELPERS=PASS JQ_CASES=$jq_cases"

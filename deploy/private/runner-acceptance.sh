@@ -16,6 +16,7 @@ readonly temp="$RUNNER_TEMP/deploy-01c"
 readonly report="$temp/report.txt"
 readonly raw="$temp/raw"
 source "$here/runner-acceptance-helpers.sh"
+source "$here/runner-acceptance-network.sh"
 
 mkdir -m 700 -p -- "$raw"
 touch "$report"
@@ -36,100 +37,6 @@ record_sanitized_rule_diff() {
   record "FIREWALL_${family}_DIFF_BEGIN"
   sanitize_rule_diff "$file"
   record "FIREWALL_${family}_DIFF_END"
-}
-
-record_sysctl_changes() {
-  local before=$1 after=$2 key old_value new_value scope
-  while IFS=$'\t' read -r key old_value new_value; do
-    scope=HOST_POLICY_OR_UNKNOWN
-    if [[ $key == net.ipv4.ip_forward || $key == net.ipv6.conf.*.forwarding || $key == net.bridge.bridge-nf-call-* ]]; then
-      scope=DOCKER_GLOBAL_OR_TEST_NETWORK_EFFECT
-    fi
-    record "SYSCTL_CHANGE=$key SCOPE=$scope BEFORE=${old_value:-MISSING} AFTER=${new_value:-MISSING}"
-  done < <(sysctl_changes "$before" "$after")
-}
-
-snapshot_sysctls() {
-  local destination=$1 key
-  : > "$destination"
-  for key in net.ipv4.ip_forward net.ipv6.conf.all.forwarding net.ipv6.conf.default.forwarding net.ipv6.conf.all.disable_ipv6 net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables; do
-    value=$(sysctl -n "$key" 2>/dev/null || printf 'UNAVAILABLE')
-    printf '%s=%s\n' "$key" "$value" >> "$destination"
-  done
-}
-
-snapshot_services() {
-  local destination=$1 unit state
-  : > "$destination"
-  for unit in docker containerd ufw ssh aliyun cloudmonitor; do
-    state=$(systemctl show --property=ActiveState --value "$unit" 2>/dev/null || printf 'NOT_INSTALLED')
-    printf '%s=%s\n' "$unit" "$state" >> "$destination"
-  done
-}
-
-snapshot_listeners() { ss -H -lntu | sort > "$1"; }
-
-snapshot_network_state() {
-  local phase=$1 destination="$raw/network-$phase"
-  mkdir -m 700 -p -- "$destination"
-  sudo iptables-save -c > "$destination/iptables-v4"
-  sudo ip6tables-save -c > "$destination/iptables-v6"
-  sudo nft list ruleset > "$destination/nft"
-  snapshot_sysctls "$destination/sysctls"
-  snapshot_services "$destination/services"
-  snapshot_listeners "$destination/listeners"
-  docker_local ps -a --filter "name=deploy-01c-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --format '{{.Names}}' | sort > "$destination/test-containers"
-  docker_local network ls --filter "name=deploy-01c-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --format '{{.Name}}' | sort > "$destination/test-networks"
-  if [[ -s $destination/test-containers || -s $destination/test-networks ]]; then
-    record "NETWORK_TEST_RESOURCE_RESIDUE_AT_$phase=DETECTED"
-  else
-    record "NETWORK_TEST_RESOURCE_RESIDUE_AT_$phase=NONE"
-  fi
-  record "NETWORK_STATE_SNAPSHOT=$phase"
-}
-
-compare_network_state() {
-  local from=$1 to=$2 family snapshot before after scope key old_value new_value
-  for family in iptables-v4 iptables-v6 nft; do
-    before="$raw/network-$from/$family"
-    after="$raw/network-$to/$family"
-    normalize_firewall "$family" "$before" "$raw/$family.$from.normalized"
-    normalize_firewall "$family" "$after" "$raw/$family.$to.normalized"
-    if compare_files "$raw/$family.$from.normalized" "$raw/$family.$to.normalized" "$raw/$family.$from-to-$to.diff"; then
-      record "NETWORK_PHASE_${from}_TO_${to}_${family^^}=$diff_result"
-      if [[ $diff_result == CHANGED ]]; then
-        record_sanitized_rule_diff "${from}_TO_${to}_${family}" "$raw/$family.$from-to-$to.diff"
-      fi
-    else
-      record "NETWORK_PHASE_${from}_TO_${to}_${family^^}=ERROR"
-      return 1
-    fi
-  done
-  if diff -q "$raw/network-$from/sysctls" "$raw/network-$to/sysctls" >/dev/null; then
-    record "NETWORK_PHASE_${from}_TO_${to}_SYSCTLS=UNCHANGED"
-  else
-    record "NETWORK_PHASE_${from}_TO_${to}_SYSCTLS=CHANGED"
-    while IFS=$'\t' read -r key old_value new_value; do
-      scope=HOST_POLICY_OR_UNKNOWN
-      if [[ $key == net.ipv4.ip_forward || $key == net.ipv6.conf.*.forwarding || $key == net.bridge.bridge-nf-call-* ]]; then
-        scope=DOCKER_OR_TEST_NETWORK_EFFECT_UNATTRIBUTED
-      fi
-      record "NETWORK_PHASE_SYSCTL_CHANGE=$from->$to KEY=$key SCOPE=$scope BEFORE=${old_value:-MISSING} AFTER=${new_value:-MISSING}"
-    done < <(sysctl_changes "$raw/network-$from/sysctls" "$raw/network-$to/sysctls")
-  fi
-  for snapshot in services listeners test-containers test-networks; do
-    before="$raw/network-$from/$snapshot"
-    after="$raw/network-$to/$snapshot"
-    if compare_files "$before" "$after" "$raw/$snapshot.$from-to-$to.diff"; then
-      record "NETWORK_PHASE_${from}_TO_${to}_${snapshot^^}=$diff_result"
-      if [[ $diff_result == CHANGED && ( $snapshot == test-containers || $snapshot == test-networks ) ]]; then
-        sed -E 's/deploy-01c-[^[:space:]]+/<TEST_RESOURCE>/g' "$raw/$snapshot.$from-to-$to.diff" | sed '/^--- /d; /^\+\+\+ /d' | while IFS= read -r line; do record "NETWORK_TEST_RESOURCE_DIFF=$line"; done
-      fi
-    else
-      record "NETWORK_PHASE_${from}_TO_${to}_${snapshot^^}=ERROR"
-      return 1
-    fi
-  done
 }
 
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || fail 'Runner is not GitHub-hosted.'
