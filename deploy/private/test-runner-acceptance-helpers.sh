@@ -10,8 +10,11 @@ printf 'same\n' > "$tmp/right"
 compare_files "$tmp/left" "$tmp/right" "$tmp/diff.out"
 [[ $diff_result == UNCHANGED ]]
 
-printf '%s\n' '-A DOCKER -d 198.51.100.8 -j ACCEPT' '-A INPUT -d fd42:1c::10 -j DROP' > "$tmp/rule.diff"
+printf '%s\n' ':FORWARD ACCEPT [0:0]' ':DOCKER - [0:0]' ':DOCKER-USER - [0:0]' '-A DOCKER -d 198.51.100.8 -j ACCEPT' '-A INPUT -d fd42:1c::10 -j DROP' > "$tmp/rule.diff"
 sanitize_rule_diff "$tmp/rule.diff" > "$tmp/rule.sanitized"
+grep -q '^:FORWARD ACCEPT \[0:0\]$' "$tmp/rule.sanitized"
+grep -q '^:DOCKER - \[0:0\]$' "$tmp/rule.sanitized"
+grep -q '^:DOCKER-USER - \[0:0\]$' "$tmp/rule.sanitized"
 grep -q -- '-A DOCKER -d <IPV4> -j ACCEPT' "$tmp/rule.sanitized"
 grep -q -- '-A INPUT -d <IPV6> -j DROP' "$tmp/rule.sanitized"
 ! grep -Eq '198\.51\.100\.8|fd42:1c::10' "$tmp/rule.sanitized"

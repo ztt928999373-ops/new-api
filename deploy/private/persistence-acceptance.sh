@@ -61,12 +61,6 @@ finish() {
 trap finish EXIT
 
 state_project() { sed -n 's/^PRIVATE_PROJECT=//p' "$1/.env"; }
-compose_state() {
-  local state=$1 project
-  project=$(state_project "$state")
-  [[ $project =~ ^suanjie-private-[0-9a-f]{16}$ ]] || fail 'Unexpected lifecycle project id.'
-  docker_local compose --env-file "$state/.env" -p "$project" -f "$here/compose.yml" "$@"
-}
 
 run_root_acceptance() {
   local state=$1 mode=$2 project output
@@ -96,7 +90,7 @@ record 'SYNTHETIC_ROOT_INITIALIZATION_AND_LOGIN=PASS'
 
 marker=$(openssl rand -hex 16)
 marker_sql="CREATE TABLE IF NOT EXISTS deploy_acceptance_marker (value text PRIMARY KEY); INSERT INTO deploy_acceptance_marker(value) VALUES ('$marker') ON CONFLICT DO NOTHING;"
-compose_state "$original" exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -c "$1"' sh "$marker_sql" >/dev/null
+compose_state "$original" "$here/compose.yml" exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -c "$1"' sh "$marker_sql" >/dev/null
 original_project=$(state_project "$original")
 app_volume="${original_project}_app-data"
 db_volume="${original_project}_pg-data"
@@ -105,14 +99,14 @@ docker_local run --rm --network none --read-only --cap-drop ALL --security-opt n
 original_volumes=$(docker_local volume inspect --format '{{.Name}} {{.Mountpoint}}' "$app_volume" "$db_volume" | sort)
 
 bash "$manager" stop-app "$original"
-compose_state "$original" rm -f app >/dev/null
+compose_state "$original" "$here/compose.yml" rm -f app >/dev/null
 bash "$manager" start "$original"
 for attempt in {1..60}; do
   if curl --fail --silent --show-error "http://127.0.0.1:$app_port/api/status" >/dev/null; then break; fi
   (( attempt < 60 )) || fail 'Recreated app did not become healthy.'
   sleep 2
 done
-persisted_marker=$(compose_state "$original" exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -Atqc "SELECT value FROM deploy_acceptance_marker"')
+persisted_marker=$(compose_state "$original" "$here/compose.yml" exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -Atqc "SELECT value FROM deploy_acceptance_marker"')
 [[ $persisted_marker == "$marker" ]] || fail 'Database marker did not survive app recreation.'
 file_marker=$(docker_local run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -v "$app_volume:/data:ro" --entrypoint /bin/bash "$pg_image" -eu -c 'cat /data/.deploy-acceptance-marker')
 [[ $file_marker == "$marker" ]] || fail 'App-data marker did not survive app recreation.'
@@ -120,11 +114,11 @@ file_marker=$(docker_local run --rm --network none --read-only --cap-drop ALL --
 record 'PERSISTENT_DATA_AFTER_APP_CONTAINER_RECREATION=PASS'
 
 bash "$manager" stop-app "$original"
-compose_state "$original" stop db >/dev/null
-compose_state "$original" rm -f db >/dev/null
-compose_state "$original" up -d --no-deps --wait --wait-timeout 120 db
+compose_state "$original" "$here/compose.yml" stop db >/dev/null
+compose_state "$original" "$here/compose.yml" rm -f db >/dev/null
+compose_state "$original" "$here/compose.yml" up -d --no-deps --wait --wait-timeout 120 db
 bash "$manager" start "$original"
-recreated_db_marker=$(compose_state "$original" exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -Atqc "SELECT value FROM deploy_acceptance_marker"')
+recreated_db_marker=$(compose_state "$original" "$here/compose.yml" exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -Atqc "SELECT value FROM deploy_acceptance_marker"')
 [[ $recreated_db_marker == "$marker" ]] || fail 'Database marker did not survive PostgreSQL container recreation.'
 record 'POSTGRES_DATA_AFTER_CONTAINER_RECREATION=PASS'
 
@@ -138,7 +132,7 @@ original_volume_snapshot=$(docker_local volume inspect --format '{{.Name}} {{.Mo
 bash "$manager" restore "$restored" "$backup_path" "$restore_port"
 restored_project=$(state_project "$restored")
 [[ $restored_project != "$original_project" ]] || fail 'Restore reused the original project.'
-restored_marker=$(compose_state "$restored" exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -Atqc "SELECT value FROM deploy_acceptance_marker"')
+restored_marker=$(compose_state "$restored" "$here/compose.yml" exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -Atqc "SELECT value FROM deploy_acceptance_marker"')
 [[ $restored_marker == "$marker" ]] || fail 'Database marker did not survive backup and restore.'
 restored_app_volume="${restored_project}_app-data"
 restored_file_marker=$(docker_local run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -v "$restored_app_volume:/data:ro" --entrypoint /bin/bash "$pg_image" -eu -c 'cat /data/.deploy-acceptance-marker')

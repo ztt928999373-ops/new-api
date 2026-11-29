@@ -69,6 +69,69 @@ snapshot_services() {
 
 snapshot_listeners() { ss -H -lntu | sort > "$1"; }
 
+snapshot_network_state() {
+  local phase=$1 destination="$raw/network-$phase"
+  mkdir -m 700 -p -- "$destination"
+  sudo iptables-save -c > "$destination/iptables-v4"
+  sudo ip6tables-save -c > "$destination/iptables-v6"
+  sudo nft list ruleset > "$destination/nft"
+  snapshot_sysctls "$destination/sysctls"
+  snapshot_services "$destination/services"
+  snapshot_listeners "$destination/listeners"
+  docker_local ps -a --filter "name=deploy-01c-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --format '{{.Names}}' | sort > "$destination/test-containers"
+  docker_local network ls --filter "name=deploy-01c-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --format '{{.Name}}' | sort > "$destination/test-networks"
+  if [[ -s $destination/test-containers || -s $destination/test-networks ]]; then
+    record "NETWORK_TEST_RESOURCE_RESIDUE_AT_$phase=DETECTED"
+  else
+    record "NETWORK_TEST_RESOURCE_RESIDUE_AT_$phase=NONE"
+  fi
+  record "NETWORK_STATE_SNAPSHOT=$phase"
+}
+
+compare_network_state() {
+  local from=$1 to=$2 family snapshot before after scope key old_value new_value
+  for family in iptables-v4 iptables-v6 nft; do
+    before="$raw/network-$from/$family"
+    after="$raw/network-$to/$family"
+    normalize_firewall "$family" "$before" "$raw/$family.$from.normalized"
+    normalize_firewall "$family" "$after" "$raw/$family.$to.normalized"
+    if compare_files "$raw/$family.$from.normalized" "$raw/$family.$to.normalized" "$raw/$family.$from-to-$to.diff"; then
+      record "NETWORK_PHASE_${from}_TO_${to}_${family^^}=$diff_result"
+      if [[ $diff_result == CHANGED ]]; then
+        record_sanitized_rule_diff "${from}_TO_${to}_${family}" "$raw/$family.$from-to-$to.diff"
+      fi
+    else
+      record "NETWORK_PHASE_${from}_TO_${to}_${family^^}=ERROR"
+      return 1
+    fi
+  done
+  if diff -q "$raw/network-$from/sysctls" "$raw/network-$to/sysctls" >/dev/null; then
+    record "NETWORK_PHASE_${from}_TO_${to}_SYSCTLS=UNCHANGED"
+  else
+    record "NETWORK_PHASE_${from}_TO_${to}_SYSCTLS=CHANGED"
+    while IFS=$'\t' read -r key old_value new_value; do
+      scope=HOST_POLICY_OR_UNKNOWN
+      if [[ $key == net.ipv4.ip_forward || $key == net.ipv6.conf.*.forwarding || $key == net.bridge.bridge-nf-call-* ]]; then
+        scope=DOCKER_OR_TEST_NETWORK_EFFECT_UNATTRIBUTED
+      fi
+      record "NETWORK_PHASE_SYSCTL_CHANGE=$from->$to KEY=$key SCOPE=$scope BEFORE=${old_value:-MISSING} AFTER=${new_value:-MISSING}"
+    done < <(sysctl_changes "$raw/network-$from/sysctls" "$raw/network-$to/sysctls")
+  fi
+  for snapshot in services listeners test-containers test-networks; do
+    before="$raw/network-$from/$snapshot"
+    after="$raw/network-$to/$snapshot"
+    if compare_files "$before" "$after" "$raw/$snapshot.$from-to-$to.diff"; then
+      record "NETWORK_PHASE_${from}_TO_${to}_${snapshot^^}=$diff_result"
+      if [[ $diff_result == CHANGED && ( $snapshot == test-containers || $snapshot == test-networks ) ]]; then
+        sed -E 's/deploy-01c-[^[:space:]]+/<TEST_RESOURCE>/g' "$raw/$snapshot.$from-to-$to.diff" | sed '/^--- /d; /^\+\+\+ /d' | while IFS= read -r line; do record "NETWORK_TEST_RESOURCE_DIFF=$line"; done
+      fi
+    else
+      record "NETWORK_PHASE_${from}_TO_${to}_${snapshot^^}=ERROR"
+      return 1
+    fi
+  done
+}
+
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || fail 'Runner is not GitHub-hosted.'
 [[ $(uname -s):$(uname -m) == Linux:x86_64 ]] || fail 'Expected Linux amd64.'
 [[ $revision =~ ^[0-9a-f]{40}$ ]] || fail 'Invalid acceptance revision.'
@@ -180,6 +243,25 @@ cleanup() {
         cleanup_rc=1
       fi
     done
+    if [[ -f $raw/network-postinstall/iptables-v4 && -f $raw/network-pre-business/iptables-v4 ]]; then
+      snapshot_network_state after-cleanup || cleanup_rc=1
+      compare_network_state postinstall first-network-init || cleanup_rc=1
+      compare_network_state first-network-init pre-business || cleanup_rc=1
+      compare_network_state before-ipv6-network ipv6-network-created || cleanup_rc=1
+      compare_network_state ipv6-network-created pre-business || cleanup_rc=1
+      compare_network_state pre-business after-cleanup || cleanup_rc=1
+      compare_network_state postinstall after-cleanup || cleanup_rc=1
+      if [[ -s $raw/network-after-cleanup/test-containers || -s $raw/network-after-cleanup/test-networks ]]; then
+        record 'FINAL_TEST_NETWORK_RESOURCE_RESIDUE=DETECTED'
+        cleanup_rc=1
+      else
+        record 'FINAL_TEST_NETWORK_RESOURCE_RESIDUE=NONE'
+      fi
+      record 'DOCKER_GLOBAL_STATE_RESTORED_TO_POSTINSTALL_BASELINE=NOT_CLAIMED'
+    else
+      record 'NETWORK_PHASE_SNAPSHOTS=INCOMPLETE'
+      cleanup_rc=1
+    fi
   elif [[ -f $raw/iptables-v4.before ]]; then
     record 'POSTINSTALL_FIREWALL_BASELINE=NOT_CAPTURED'
   fi
@@ -192,6 +274,7 @@ cleanup() {
     (( cleanup_rc == 0 )) || rc=1
     (( tests_complete == 1 )) || rc=1
   fi
+  record 'PACKAGE_ROLLBACK=NOT_PERFORMED RUNNER_DISPOSAL=GITHUB_HOSTED_JOB_LIFECYCLE'
   sha256sum "$report" > "$temp/report.sha256" || rc=1
   exit "$rc"
 }
@@ -324,6 +407,7 @@ dpkg-query -W -f='${binary:Package}\t${Version}\n' | sort > "$raw/packages.posti
 snapshot_sysctls "$raw/sysctls.postinstall"
 snapshot_services "$raw/services.postinstall"
 snapshot_listeners "$raw/listeners.postinstall"
+snapshot_network_state postinstall
 for family in iptables-v4 iptables-v6 nft; do
   normalize_firewall "$family" "$raw/$family.before" "$raw/$family.before.normalized"
   normalize_firewall "$family" "$raw/$family.postinstall" "$raw/$family.postinstall.normalized"
@@ -413,6 +497,7 @@ mock_container="$mock_network-mock"
 mock_port=39127
 ipv6_network="deploy-01c-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-ipv6"
 docker_local network create "$mock_network" >/dev/null
+snapshot_network_state first-network-init
 docker_local run -d --name "$mock_container" --network "$mock_network" \
   -p "127.0.0.1:$mock_port:8080" \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -446,7 +531,9 @@ docker_local network rm "$mock_network" >/dev/null
 mock_network=
 ipv6_network="deploy-01c-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-ipv6"
 ipv6_container="${ipv6_network}-server"
+snapshot_network_state before-ipv6-network
 docker_local network create --ipv6 --internal --subnet fd42:1c::/64 "$ipv6_network" >/dev/null
+snapshot_network_state ipv6-network-created
 docker_local network inspect "$ipv6_network" | jq -e '.[0] | .EnableIPv6 == true and any(.IPAM.Config[]?; .Subnet == "fd42:1c::/64")' >/dev/null || fail 'Docker IPv6 network lacks the expected subnet.'
 docker_local run -d --name "$ipv6_container" --network "$ipv6_network" --ip6 fd42:1c::10 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -467,6 +554,13 @@ else
   fail 'Container outside the isolated IPv6 network reached its synthetic server.'
 fi
 record 'DOCKER_IPV6_HOST_PUBLICATION=NONE (not an Internet reachability test)'
+docker_local rm -f "$ipv6_container" >/dev/null
+docker_local inspect "$ipv6_container" >/dev/null 2>&1 && fail 'IPv6 test container remained after cleanup.'
+ipv6_container=
+docker_local network rm "$ipv6_network" >/dev/null
+docker_local network inspect "$ipv6_network" >/dev/null 2>&1 && fail 'IPv6 test network remained after cleanup.'
+ipv6_network=
+snapshot_network_state pre-business
 
 if id deploy-acceptance >/dev/null 2>&1; then fail 'Unexpected pre-existing deploy-acceptance account.'; fi
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin deploy-acceptance

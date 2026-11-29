@@ -90,7 +90,7 @@ normalize_firewall() {
 sanitize_rule_diff() {
   sed -E \
     -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/<IPV4>/g' \
-    -e 's/[[:xdigit:]]*:[[:xdigit:]:]+/<IPV6>/g' \
+    -e 's/(^|[^[:alnum:]_.-])(([[:xdigit:]]{0,4}:){2,}[[:xdigit:]:]{0,39})([^[:alnum:]_.-]|$)/\1<IPV6>\4/g' \
     -e 's/deploy-01c-[^[:space:]]+/<TEST_RESOURCE>/g' "$1"
 }
 
