@@ -25,6 +25,30 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 record() { printf '%s\n' "$*"; }
 docker_local() { docker --host unix:///var/run/docker.sock "$@"; }
 
+record_sanitized_rule_diff() {
+  local family=$1 file=$2 docker_lines bridge_lines other_lines
+  docker_lines=$(grep -Ec '^[+-].*(DOCKER|docker0)' "$file" || true)
+  bridge_lines=$(grep -Eic '^[+-].*br-[0-9a-f]+' "$file" || true)
+  other_lines=$(grep -E '^[-+][^-+]' "$file" | grep -Evc '(DOCKER|docker0|br-[0-9a-f]+)' || true)
+  record "FIREWALL_${family}_DIFF_DOCKER_GLOBAL_RULE_LINES=${docker_lines:-0}"
+  record "FIREWALL_${family}_DIFF_TEST_BRIDGE_RULE_LINES=${bridge_lines:-0}"
+  record "FIREWALL_${family}_DIFF_OTHER_POLICY_LINES=${other_lines:-0}"
+  record "FIREWALL_${family}_DIFF_BEGIN"
+  sanitize_rule_diff "$file"
+  record "FIREWALL_${family}_DIFF_END"
+}
+
+record_sysctl_changes() {
+  local before=$1 after=$2 key old_value new_value scope
+  while IFS=$'\t' read -r key old_value new_value; do
+    scope=HOST_POLICY_OR_UNKNOWN
+    if [[ $key == net.ipv4.ip_forward || $key == net.ipv6.conf.*.forwarding || $key == net.bridge.bridge-nf-call-* ]]; then
+      scope=DOCKER_GLOBAL_OR_TEST_NETWORK_EFFECT
+    fi
+    record "SYSCTL_CHANGE=$key SCOPE=$scope BEFORE=${old_value:-MISSING} AFTER=${new_value:-MISSING}"
+  done < <(sysctl_changes "$before" "$after")
+}
+
 snapshot_sysctls() {
   local destination=$1 key
   : > "$destination"
@@ -136,14 +160,25 @@ cleanup() {
       before="$raw/$family.before.normalized" after="$raw/$family.after.normalized"
       if compare_files "$before" "$after" "$raw/$family.diff"; then
         record "FIREWALL_${family}_AFTER_TEST_CLEANUP=$diff_result"
-        [[ $diff_result == UNCHANGED ]] || cleanup_rc=1
+        if [[ $diff_result == CHANGED ]]; then
+          record_sanitized_rule_diff "$family" "$raw/$family.diff"
+          cleanup_rc=1
+        fi
       else
         record "FIREWALL_${family}_AFTER_TEST_CLEANUP=ERROR"
         cleanup_rc=1
       fi
     done
     for snapshot in sysctls services listeners; do
-      if diff -u "$raw/$snapshot.postinstall" "$raw/$snapshot.after" > "$raw/$snapshot.cleanup.diff"; then record "${snapshot^^}_AFTER_TEST_CLEANUP=UNCHANGED"; else record "${snapshot^^}_AFTER_TEST_CLEANUP=CHANGED"; cleanup_rc=1; fi
+      if diff -u "$raw/$snapshot.postinstall" "$raw/$snapshot.after" > "$raw/$snapshot.cleanup.diff"; then
+        record "${snapshot^^}_AFTER_TEST_CLEANUP=UNCHANGED"
+      else
+        record "${snapshot^^}_AFTER_TEST_CLEANUP=CHANGED"
+        if [[ $snapshot == sysctls ]]; then
+          record_sysctl_changes "$raw/sysctls.postinstall" "$raw/sysctls.after"
+        fi
+        cleanup_rc=1
+      fi
     done
   elif [[ -f $raw/iptables-v4.before ]]; then
     record 'POSTINSTALL_FIREWALL_BASELINE=NOT_CAPTURED'

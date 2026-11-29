@@ -57,14 +57,19 @@ function requireCondition(condition) {
 }
 
 async function request(path, { body, bearer, accepted = [200] } = {}) {
+  const result = await requestWithStatus(path, { body, bearer });
+  requireCondition(accepted.includes(result.status));
+  return result.body;
+}
+
+async function requestWithStatus(path, { body, bearer } = {}) {
   const res = await fetch(`http://app:3000${path}`, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { 'Content-Type': 'application/json', ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
     redirect: 'error', signal: AbortSignal.timeout(15000),
   });
-  requireCondition(accepted.includes(res.status));
-  return res.json();
+  return { status: res.status, body: await res.json() };
 }
 
 async function loginRoot(username, password) {
@@ -98,11 +103,18 @@ async function verifyExistingRoot(credentials) {
   const bearer = await loginRoot(credentials.username, credentials.password);
   const health = await request('/api/status');
   requireCondition(health.success === true && health.data.register_enabled === false);
+  console.log('PASS: RESTORED_REGISTRATION_ENABLED=false');
   const registration = await request('/api/user/register', { body: { username: 'restore-denied', password: 'synthetic-invalid-registration-password', email: 'restore-denied@example.invalid' } });
   requireCondition(registration.success === false);
-  const topup = await request('/api/user/self/topup/info', { bearer });
-  requireCondition(topup.success === true && topup.data?.payment_compliance_confirmed === false &&
-    ['online', 'stripe', 'creem', 'waffo', 'waffo_pancake'].every(name => topup.data[`enable_${name}_topup`] === false));
+  console.log('PASS: RESTORED_REGISTRATION_REJECTED=true');
+  const topup = await requestWithStatus('/api/user/topup/info', { bearer });
+  requireCondition(topup.status === 200);
+  console.log('PASS: RESTORED_TOPUP_INFO_HTTP_STATUS=200');
+  requireCondition(topup.body.success === true);
+  requireCondition(topup.body.data?.payment_compliance_confirmed === false);
+  requireCondition(['online', 'stripe', 'creem', 'waffo', 'waffo_pancake']
+    .every(name => topup.body.data[`enable_${name}_topup`] === false));
+  console.log('PASS: RESTORED_PAYMENT_COMPLIANCE_CONFIRMED=false TOPUP_CHANNELS_DISABLED=true');
 }
 
 async function mockCount() {
@@ -137,12 +149,35 @@ async function verify(setStage) {
   const who = await request('/api/user/self', { bearer });
   requireCondition(who.success === true && who.data?.username === username && who.data?.role === 100);
 
-  setStage('registration and online top-up closed');
+  setStage('registration rejection');
   const registration = await request('/api/user/register', { body: { username: 'smoke-denied', password, email: 'smoke-denied@example.invalid' } });
-  requireCondition(registration.success === false && (await request('/api/status')).data?.register_enabled === false);
-  const topup = await request('/api/user/self/topup/info', { bearer });
-  requireCondition(topup.success === true && topup.data?.payment_compliance_confirmed === false &&
-    ['online', 'stripe', 'creem', 'waffo', 'waffo_pancake'].every(name => topup.data[`enable_${name}_topup`] === false));
+  requireCondition(registration.success === false);
+  console.log('PASS: REGISTRATION_REJECTED=true');
+  setStage('registration status remains closed');
+  const statusAfterRegistration = await request('/api/status');
+  requireCondition(statusAfterRegistration.success === true && statusAfterRegistration.data?.register_enabled === false);
+  console.log('PASS: REGISTRATION_ENABLED=false');
+
+  setStage('top-up info HTTP status and payment flags');
+  const topup = await requestWithStatus('/api/user/topup/info', { bearer });
+  requireCondition(topup.status === 200);
+  console.log(`PASS: TOPUP_INFO_HTTP_STATUS=${topup.status}`);
+  requireCondition(topup.body.success === true);
+  requireCondition(topup.body.data?.payment_compliance_confirmed === false);
+  console.log('PASS: PAYMENT_COMPLIANCE_CONFIRMED=false');
+  for (const name of ['online', 'stripe', 'creem', 'waffo', 'waffo_pancake']) {
+    requireCondition(topup.body.data[`enable_${name}_topup`] === false);
+    console.log(`PASS: TOPUP_CHANNEL_${name.toUpperCase()}_ENABLED=false`);
+  }
+  setStage('disabled top-up payment request rejection');
+  const topupAmount = topup.body.data?.min_topup;
+  requireCondition(Number.isSafeInteger(topupAmount) && topupAmount > 0);
+  const topupAttempt = await requestWithStatus('/api/user/pay', {
+    bearer,
+    body: { amount: topupAmount, payment_method: 'suanjie-disabled-smoke-method' },
+  });
+  requireCondition(topupAttempt.status === 200 && topupAttempt.body?.message === 'error');
+  console.log(`PASS: TOPUP_PAYMENT_HTTP_STATUS=${topupAttempt.status} REJECTED=true`);
 
   setStage('synthetic channel creation');
   const channel = await request('/api/channel/', { bearer, body: { mode: 'single', channel: {
