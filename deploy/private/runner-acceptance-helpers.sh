@@ -19,6 +19,7 @@ compare_files() {
 
 validate_daemon_network_settings() {
   jq -e '
+    . as $cfg |
     type == "object" and
     all(["iptables", "ip6tables", "allow-direct-routing"][];
       . as $key | (($cfg | has($key)) | not) or ($cfg[$key] | type == "boolean")
@@ -27,6 +28,41 @@ validate_daemon_network_settings() {
     .ip6tables != false and
     .["allow-direct-routing"] != true
   ' "$1" >/dev/null
+}
+
+parse_one_line_docker_source() {
+  local line=$1 options option arch_count=0 signed_by_count=0
+  local -a option_values
+
+  if [[ ! $line =~ ^[[:space:]]*deb[[:space:]]+\[([^]]*)\][[:space:]]+([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]*$ ]]; then
+    return 1
+  fi
+
+  options=${BASH_REMATCH[1]//,/ }
+  parsed_source_type=deb
+  parsed_source_uri=${BASH_REMATCH[2]}
+  parsed_source_suite=${BASH_REMATCH[3]}
+  parsed_source_component=${BASH_REMATCH[4]}
+  parsed_source_arch=
+  parsed_source_signed_by=
+  read -r -a option_values <<< "$options"
+  for option in "${option_values[@]}"; do
+    case $option in
+      arch=amd64)
+        (( arch_count == 0 )) || return 1
+        arch_count=1
+        parsed_source_arch=amd64
+        ;;
+      signed-by=*)
+        (( signed_by_count == 0 )) || return 1
+        parsed_source_signed_by=${option#signed-by=}
+        [[ -n $parsed_source_signed_by ]] || return 1
+        signed_by_count=1
+        ;;
+      *) return 1 ;;
+    esac
+  done
+  (( arch_count == 1 && signed_by_count == 1 ))
 }
 
 candidate_origins() {

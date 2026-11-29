@@ -62,7 +62,6 @@ record "CPU=$(nproc) vCPU"
 record "MEMORY=$(awk '/MemTotal/ {printf "%.0f MiB", $2/1024}' /proc/meminfo)"
 record "DISK=$(df -h "$RUNNER_TEMP" | awk 'NR==2 {printf "size=%s available=%s", $2, $4}')"
 record "CHECKOUT_SHA=$revision"
-bash "$here/test-runner-acceptance-helpers.sh"
 
 docker_local version --format 'DOCKER_CLIENT={{.Client.Version}} DOCKER_SERVER={{.Server.Version}}' > "$raw/docker-version.txt"
 cat "$raw/docker-version.txt"
@@ -163,6 +162,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+bash "$here/test-runner-acceptance-helpers.sh" || fail 'Runner acceptance helper tests failed.'
+bash "$here/test-persistence-acceptance-cleanup.sh" || fail 'Persistence cleanup helper tests failed.'
+
 source_matches=$(sudo grep -RIlE 'download\.docker\.com/linux/ubuntu' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null || true)
 source_reused=0
 if [[ -n $source_matches ]]; then
@@ -180,20 +182,10 @@ if [[ -n $source_matches ]]; then
   elif [[ $existing_source == *.list ]]; then
     mapfile -t source_lines < <(sudo awk '!/^[[:space:]]*(#|$)/ {print}' "$existing_source")
     (( ${#source_lines[@]} == 1 )) || fail 'Existing Docker one-line source has multiple active entries.'
-    read -r source_type source_options source_uri source_suite source_component source_extra <<< "${source_lines[0]}"
-    [[ $source_type == deb && $source_options == \[*\] && -z ${source_extra:-} ]] || fail 'Existing Docker one-line source uses unsupported syntax.'
-    source_options=${source_options#[}; source_options=${source_options%]}
-    source_options=${source_options//,/ }
-    source_arch=0; signed_by=
-    for source_option in $source_options; do
-      case $source_option in
-        arch=amd64) (( source_arch == 0 )) || fail 'Duplicate architecture option in Docker source.'; source_arch=1 ;;
-        signed-by=*) [[ -z $signed_by ]] || fail 'Duplicate Signed-By option in Docker source.'; signed_by=${source_option#signed-by=} ;;
-        *) fail 'Existing Docker one-line source has an unapproved option.' ;;
-      esac
-    done
-    (( source_arch == 1 )) || fail 'Existing Docker one-line source must constrain architecture to amd64.'
-    source_fields=$(printf 'Types=deb\nURIs=%s\nSuites=%s\nComponents=%s\nArchitectures=amd64\nSigned-By=%s' "$source_uri" "$source_suite" "$source_component" "$signed_by")
+    parse_one_line_docker_source "${source_lines[0]}" || fail 'Existing Docker one-line source uses unsupported syntax or options.'
+    source_fields=$(printf 'Types=%s\nURIs=%s\nSuites=%s\nComponents=%s\nArchitectures=%s\nSigned-By=%s' \
+      "$parsed_source_type" "$parsed_source_uri" "$parsed_source_suite" "$parsed_source_component" \
+      "$parsed_source_arch" "$parsed_source_signed_by")
   else
     fail 'Existing Docker APT source has an unsupported file format.'
   fi

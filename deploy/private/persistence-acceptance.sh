@@ -15,6 +15,7 @@ readonly app_port=39129
 readonly restore_port=39130
 readonly expected_revision=6132c5d8cb5d95e28a6444af4def7da780c2776f
 readonly bun_image=oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d
+source "$here/persistence-acceptance-helpers.sh"
 
 record() { printf '%s\n' "$*"; }
 fail() { record "FAIL: $*"; exit 1; }
@@ -51,6 +52,7 @@ finish() {
   cleanup_state "$restored" || cleanup_rc=1
   rm -f -- "$root/root-credentials.json" || cleanup_rc=1
   [[ ! -e $root/root-credentials.json ]] || cleanup_rc=1
+  cleanup_status_files "$root" || cleanup_rc=1
   rmdir -- "$root" 2>/dev/null || cleanup_rc=1
   if (( cleanup_rc == 0 )); then record 'LIFECYCLE_RESOURCE_CLEANUP=PASS'; else record 'LIFECYCLE_RESOURCE_CLEANUP=FAIL'; fi
   if (( rc == 0 && cleanup_rc == 0 )); then record 'PERSISTENCE_ACCEPTANCE=PASS'; else record "PERSISTENCE_ACCEPTANCE=FAIL EXIT=$rc CLEANUP_EXIT=$cleanup_rc"; (( rc != 0 )) || rc=1; fi

@@ -28,7 +28,9 @@ else
   [[ $diff_result == ERROR ]]
 fi
 
+jq_cases=NOT_RUN
 if command -v jq >/dev/null 2>&1; then
+  jq_cases=PASS
   printf '{}\n' > "$tmp/settings.json"
   validate_daemon_network_settings "$tmp/settings.json"
   printf '{"iptables":true,"ip6tables":true,"allow-direct-routing":false}\n' > "$tmp/settings.json"
@@ -50,6 +52,29 @@ else
   [[ ${ALLOW_MISSING_JQ_TESTS:-0} == 1 ]] || { echo 'jq is required for daemon-settings test cases.' >&2; exit 1; }
   echo 'DOCKER_DAEMON_JQ_CASES=NOT_RUN (jq unavailable)'
 fi
+
+line='deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable'
+parse_one_line_docker_source "$line"
+[[ $parsed_source_type == deb &&
+   $parsed_source_arch == amd64 &&
+   $parsed_source_signed_by == /etc/apt/keyrings/docker.asc &&
+   $parsed_source_uri == https://download.docker.com/linux/ubuntu &&
+   $parsed_source_suite == noble &&
+   $parsed_source_component == stable ]]
+line='deb [signed-by=/etc/apt/keyrings/docker.asc,arch=amd64] https://download.docker.com/linux/ubuntu noble stable'
+parse_one_line_docker_source "$line"
+[[ $parsed_source_arch == amd64 && $parsed_source_signed_by == /etc/apt/keyrings/docker.asc ]]
+for invalid in \
+  'deb https://download.docker.com/linux/ubuntu noble stable' \
+  'deb [arch=arm64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable' \
+  'deb [arch=amd64 arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable' \
+  'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc trusted=yes] https://download.docker.com/linux/ubuntu noble stable' \
+  'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable extra'; do
+  if parse_one_line_docker_source "$invalid"; then
+    echo "invalid Docker APT source was accepted: $invalid" >&2
+    exit 1
+  fi
+done
 
 policy='docker-ce:
   Installed: (none)
@@ -73,4 +98,4 @@ normalize_firewall iptables-v4 "$tmp/iptables.before" "$tmp/iptables.before.norm
 normalize_firewall iptables-v4 "$tmp/iptables.after" "$tmp/iptables.after.normalized"
 compare_files "$tmp/iptables.before.normalized" "$tmp/iptables.after.normalized" "$tmp/firewall.diff"
 [[ $diff_result == UNCHANGED ]]
-echo 'RUNNER_ACCEPTANCE_HELPERS=PASS'
+echo "RUNNER_ACCEPTANCE_HELPERS=PASS JQ_CASES=$jq_cases"
