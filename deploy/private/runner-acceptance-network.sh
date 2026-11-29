@@ -63,33 +63,102 @@ test_resource_inventory() {
   printf 'NONE\n'
 }
 
+test_network_metadata() {
+  local expected_id=$1 expected_name=$2 inspect_json=$3 metadata id name driver bridge ipv4 ipv4_gateway ipv6 ipv6_gateway link_json rc
+  if metadata=$(jq -r --arg id "$expected_id" --arg name "$expected_name" '
+    if type != "array" or length != 1 then "NETWORK_METADATA_INVALID" else .[0] end |
+    . as $n |
+    ($n.Options // {}) as $options |
+    ($n.IPAM.Config // []) as $configs |
+    [$configs[] | select((.Subnet // "") | contains(":") | not)] as $v4 |
+    [$configs[] | select((.Subnet // "") | contains(":"))] as $v6 |
+    ($options["com.docker.network.bridge.name"] // "") as $configured_bridge |
+    if $n.Id != $id or $n.Name != $name or $n.Driver != "bridge" or
+       ($options | type) != "object" or
+       ($configured_bridge != "" and ($configured_bridge | type) != "string") then
+      "NETWORK_METADATA_INVALID"
+    elif ($v4 | length) != 1 or (($v4[0].Subnet // "") | test("^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$") | not) or
+         ($v4[0].Gateway // "") == "" or
+         (($name | endswith("-ipv6")) and (($v6 | length) != 1 or $v6[0].Subnet != "fd42:1c::/64" or ($v6[0].Gateway // "") == "")) or
+         (($name | endswith("-ipv6") | not) and ($v6 | length) != 0) then
+      "NETWORK_IPAM_INVALID"
+    else
+      [ "OK", $n.Id, $n.Name, $n.Driver,
+        (if $configured_bridge == "" then "br-" + ($n.Id[0:12]) else $configured_bridge end),
+        $v4[0].Subnet, $v4[0].Gateway,
+        (if ($v6 | length) == 1 then $v6[0].Subnet else "" end),
+        (if ($v6 | length) == 1 then $v6[0].Gateway else "" end) ] | @tsv
+    end
+  ' <<< "$inspect_json" 2>/dev/null); then
+    :
+  else
+    rc=$?
+    record "NETWORK_METADATA_INVALID EXIT=$rc"
+    return 1
+  fi
+  IFS=$'\t' read -r id name driver bridge ipv4 ipv4_gateway ipv6 ipv6_gateway <<< "$metadata"
+  if [[ $id == NETWORK_METADATA_INVALID || $id == NETWORK_IPAM_INVALID ]]; then
+    record "$id EXIT=1"
+    return 1
+  fi
+  [[ $id == OK ]] || { record 'NETWORK_METADATA_INVALID EXIT=1'; return 1; }
+  IFS=$'\t' read -r id name driver bridge ipv4 ipv4_gateway ipv6 ipv6_gateway <<< "${metadata#*$'\t'}"
+  [[ $id == "$expected_id" && $name == "$expected_name" && $driver == bridge ]] || {
+    record 'NETWORK_METADATA_INVALID EXIT=1'
+    return 1
+  }
+  [[ $bridge =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] || {
+    record 'NETWORK_METADATA_INVALID EXIT=1'
+    return 1
+  }
+  if link_json=$(ip -j -d addr show dev "$bridge" 2>/dev/null); then
+    :
+  else
+    rc=$?
+    record "NETWORK_BRIDGE_MISMATCH EXIT=$rc"
+    return 1
+  fi
+  if jq -e --arg bridge "$bridge" --arg gateway4 "$ipv4_gateway" --arg gateway6 "$ipv6_gateway" '
+    length == 1 and .[0].ifname == $bridge and .[0].linkinfo.info_kind == "bridge" and
+    ([.[0].addr_info[]?.local] as $addresses |
+      ($gateway4 == "" or ($addresses | index($gateway4) != null)) and
+      ($gateway6 == "" or ($addresses | index($gateway6) != null)))
+  ' <<< "$link_json" >/dev/null 2>&1; then
+    :
+  else
+    rc=$?
+    record "NETWORK_BRIDGE_MISMATCH EXIT=$rc"
+    return 1
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$driver" "$bridge" "$ipv4" "$ipv6"
+}
+
 snapshot_test_network_details() {
-  local destination=$1 prefix="deploy-01c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" id name inspect driver bridge subnets subnet ipv4 ipv6 networks
+  local destination=$1 prefix="deploy-01c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" id name networks inspect_json rc details
   : > "$destination" || return 1
-  networks=$(docker_local network ls --no-trunc --format '{{.ID}} {{.Name}}') || return 1
+  if networks=$(docker_local network ls --no-trunc --format '{{.ID}} {{.Name}}' 2>/dev/null); then
+    :
+  else
+    rc=$?
+    record "NETWORK_LIST_FAILED EXIT=$rc"
+    return 1
+  fi
   while IFS=' ' read -r id name; do
     [[ $name == "$prefix" || $name == "$prefix-ipv6" ]] || continue
-    inspect=$(docker_local network inspect --format '{{.Id}}|{{.Name}}|{{.Driver}}|{{index .Options "com.docker.network.bridge.name"}}|{{range .IPAM.Config}}{{.Subnet}},{{end}}' "$id") || return 1
-    IFS='|' read -r id name driver bridge subnets <<< "$inspect"
-    [[ $id =~ ^[0-9a-f]{64}$ && ( $name == "$prefix" || $name == "$prefix-ipv6" ) && $driver == bridge ]] || return 1
-    [[ -n $bridge ]] || bridge="br-${id:0:12}"
-    [[ $bridge == "br-${id:0:12}" ]] || return 1
-    ipv4=
-    ipv6=
-    IFS=',' read -ra subnet_list <<< "$subnets"
-    for subnet in "${subnet_list[@]}"; do
-      [[ -n $subnet ]] || continue
-      if [[ $subnet == *:* ]]; then
-        [[ -z $ipv6 ]] || return 1
-        ipv6=$subnet
-      else
-        [[ -z $ipv4 ]] || return 1
-        ipv4=$subnet
-      fi
-    done
-    [[ $ipv4 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || return 1
-    if [[ $name == "$prefix-ipv6" ]]; then [[ $ipv6 == fd42:1c::/64 ]]; else [[ -z $ipv6 ]]; fi || return 1
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$driver" "$bridge" "$ipv4" "$ipv6" >> "$destination" || return 1
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || { record 'NETWORK_METADATA_INVALID EXIT=1'; return 1; }
+    if inspect_json=$(docker_local network inspect "$id" 2>/dev/null); then
+      :
+    else
+      rc=$?
+      record "NETWORK_INSPECT_FAILED EXIT=$rc"
+      return 1
+    fi
+    if details=$(test_network_metadata "$id" "$name" "$inspect_json"); then
+      printf '%s\n' "$details" >> "$destination" || return 1
+    else
+      [[ -z $details ]] || record "$details"
+      return 1
+    fi
   done <<< "$networks"
 }
 
@@ -119,7 +188,7 @@ network_transition_context() {
     return 1
   fi
   IFS=$'\t' read -r action id name driver bridge ipv4 ipv6 < "$destination"
-  [[ $id =~ ^[0-9a-f]{64}$ && $bridge == "br-${id:0:12}" &&
+  [[ $id =~ ^[0-9a-f]{64}$ && $bridge =~ ^[a-zA-Z0-9_.-]{1,15}$ &&
      ( $name == "deploy-01c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ||
        $name == "deploy-01c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-ipv6" ) &&
      $driver == bridge && $ipv4 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || return 1
@@ -219,24 +288,24 @@ nft_transient_state_delta_allowed() {
 }
 
 snapshot_network_state() {
-  local phase=$1
+  local phase=$1 rc
   local destination="$raw/network-$phase"
 
-  mkdir -m 700 -p -- "$destination" || return 1
-  rm -f -- "$destination/.complete" || return 1
-  sudo iptables-save -c > "$destination/iptables-v4" || return 1
-  sudo ip6tables-save -c > "$destination/iptables-v6" || return 1
-  sudo nft list ruleset > "$destination/nft" || return 1
-  snapshot_sysctls "$destination/sysctls" || return 1
-  snapshot_services "$destination/services" || return 1
-  snapshot_listeners "$destination/listeners" || return 1
-  docker_local ps -a --format '{{.Names}} {{.Labels}}' | sort > "$destination/test-containers" || return 1
-  docker_local network ls --format '{{.Name}} {{.Labels}}' | sort > "$destination/test-networks" || return 1
-  snapshot_test_network_details "$destination/test-network-details" || return 1
-  docker_local volume ls --format '{{.Name}} {{.Labels}}' | sort > "$destination/test-volumes" || return 1
+  mkdir -m 700 -p -- "$destination" || { rc=$?; record "NETWORK_SNAPSHOT_DIRECTORY_FAILED EXIT=$rc"; return 1; }
+  rm -f -- "$destination/.complete" || { rc=$?; record "NETWORK_SNAPSHOT_MARKER_RESET_FAILED EXIT=$rc"; return 1; }
+  if sudo iptables-save -c > "$destination/iptables-v4" 2>/dev/null; then :; else rc=$?; record "FIREWALL_SNAPSHOT_FAILED FAMILY=ipv4 EXIT=$rc"; return 1; fi
+  if sudo ip6tables-save -c > "$destination/iptables-v6" 2>/dev/null; then :; else rc=$?; record "FIREWALL_SNAPSHOT_FAILED FAMILY=ipv6 EXIT=$rc"; return 1; fi
+  if sudo nft list ruleset > "$destination/nft" 2>/dev/null; then :; else rc=$?; record "FIREWALL_SNAPSHOT_FAILED FAMILY=nft EXIT=$rc"; return 1; fi
+  if snapshot_sysctls "$destination/sysctls" 2>/dev/null; then :; else rc=$?; record "SYSCTL_SNAPSHOT_FAILED EXIT=$rc"; return 1; fi
+  if snapshot_services "$destination/services" 2>/dev/null; then :; else rc=$?; record "SERVICE_SNAPSHOT_FAILED EXIT=$rc"; return 1; fi
+  if snapshot_listeners "$destination/listeners" 2>/dev/null; then :; else rc=$?; record "LISTENER_SNAPSHOT_FAILED EXIT=$rc"; return 1; fi
+  if docker_local ps -a --format '{{.Names}} {{.Labels}}' 2>/dev/null | sort > "$destination/test-containers"; then :; else rc=$?; record "RESOURCE_INVENTORY_FAILED KIND=containers EXIT=$rc"; return 1; fi
+  if docker_local network ls --format '{{.Name}} {{.Labels}}' 2>/dev/null | sort > "$destination/test-networks"; then :; else rc=$?; record "RESOURCE_INVENTORY_FAILED KIND=networks EXIT=$rc"; return 1; fi
+  if snapshot_test_network_details "$destination/test-network-details"; then :; else return 1; fi
+  if docker_local volume ls --format '{{.Name}} {{.Labels}}' 2>/dev/null | sort > "$destination/test-volumes"; then :; else rc=$?; record "RESOURCE_INVENTORY_FAILED KIND=volumes EXIT=$rc"; return 1; fi
 
   inventory_state=$(test_resource_inventory "$destination/test-containers" "$destination/test-networks" "$destination/test-volumes") || {
-    record "NETWORK_TEST_RESOURCES_AT_$phase=ERROR"
+    record "RESOURCE_INVENTORY_FAILED KIND=classification EXIT=1"
     return 1
   }
   record "NETWORK_TEST_RESOURCES_AT_$phase=$inventory_state" || return 1

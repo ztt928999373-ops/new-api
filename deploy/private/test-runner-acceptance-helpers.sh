@@ -164,6 +164,11 @@ cat > "$tmp/mock-bin/comm" <<'EOF'
 [[ ${MOCK_COMM_FAIL:-0} != 1 ]] || exit 35
 exec /usr/bin/comm "$@"
 EOF
+cat > "$tmp/mock-bin/ip" <<'EOF'
+#!/usr/bin/env bash
+[[ ${MOCK_IP_FAIL:-0} != 1 ]] || exit 36
+printf '%s\n' "${MOCK_IP_LINK_JSON:-[{\"ifname\":\"br-a1b2c3d4e5f6\",\"linkinfo\":{\"info_kind\":\"bridge\"},\"addr_info\":[{\"local\":\"172.18.0.1\"}] }]}"
+EOF
 cat > "$tmp/mock-bin/docker" <<'EOF'
 #!/usr/bin/env bash
 case $1 in
@@ -182,7 +187,8 @@ case $1 in
       exit 0
     fi
     if [[ $1 == inspect ]]; then
-      printf '%s\n' 'a1b2c3d4e5f60000000000000000000000000000000000000000000000000000|deploy-01c-mock-1|bridge|br-a1b2c3d4e5f6|172.18.0.0/16,'
+      [[ ${MOCK_DOCKER_INSPECT_FAIL:-0} != 1 ]] || exit 42
+      printf '%s\n' "${MOCK_NETWORK_INSPECT_JSON:-[{\"Id\":\"a1b2c3d4e5f60000000000000000000000000000000000000000000000000000\",\"Name\":\"deploy-01c-mock-1\",\"Driver\":\"bridge\",\"IPAM\":{\"Config\":[{\"Subnet\":\"172.18.0.0/16\",\"Gateway\":\"172.18.0.1\"}]}}]}"
       exit 0
     fi
     [[ ${MOCK_DOCKER_RESIDUE:-0} != 1 ]] || printf 'suanjie-private-deadbeef_default\n'
@@ -212,8 +218,45 @@ if network_output=$(MOCK_DOCKER_NETWORK_LS_FAIL=1 snapshot_test_network_details 
   exit 1
 fi
 [[ ! -s $tmp/network-details-failed ]]
-MOCK_DOCKER_DETAIL_NETWORKS=1 snapshot_test_network_details "$tmp/network-details"
-grep -q $'^a1b2c3d4e5f60000000000000000000000000000000000000000000000000000\tdeploy-01c-mock-1\tbridge\tbr-a1b2c3d4e5f6\t172.18.0.0/16\t$' "$tmp/network-details"
+if network_output=$(MOCK_DOCKER_DETAIL_NETWORKS=1 MOCK_DOCKER_INSPECT_FAIL=1 snapshot_test_network_details "$tmp/network-inspect-failed" 2>&1); then
+  echo 'Docker network inspect failure was accepted' >&2
+  exit 1
+fi
+grep -q '^NETWORK_INSPECT_FAILED EXIT=42$' <<< "$network_output"
+network_metadata_cases=NOT_RUN
+if command -v jq >/dev/null 2>&1; then
+  network_metadata_cases=PASS
+  metadata_id=a1b2c3d4e5f60000000000000000000000000000000000000000000000000000
+  for options in omitted empty missing-name; do
+    case $options in
+      omitted) option_json= ;;
+      empty) option_json=',"Options":{}' ;;
+      missing-name) option_json=',"Options":{"com.docker.network.bridge.enable_icc":"true"}' ;;
+    esac
+    json="[{\"Id\":\"$metadata_id\",\"Name\":\"deploy-01c-mock-1\",\"Driver\":\"bridge\",\"IPAM\":{\"Config\":[{\"Subnet\":\"172.18.0.0/16\",\"Gateway\":\"172.18.0.1\"}]}$option_json}]"
+    parsed=$(MOCK_IP_LINK_JSON='[{"ifname":"br-a1b2c3d4e5f6","linkinfo":{"info_kind":"bridge"},"addr_info":[{"local":"172.18.0.1"}] }]' test_network_metadata "$metadata_id" deploy-01c-mock-1 "$json")
+    [[ $parsed == *$'\tbr-a1b2c3d4e5f6\t'* ]]
+  done
+  json="[{\"Id\":\"$metadata_id\",\"Name\":\"deploy-01c-mock-1\",\"Driver\":\"bridge\",\"Options\":{\"com.docker.network.bridge.name\":\"custombr0\"},\"IPAM\":{\"Config\":[{\"Subnet\":\"172.18.0.0/16\",\"Gateway\":\"172.18.0.1\"}]}}]"
+  parsed=$(MOCK_IP_LINK_JSON='[{"ifname":"custombr0","linkinfo":{"info_kind":"bridge"},"addr_info":[{"local":"172.18.0.1"}] }]' test_network_metadata "$metadata_id" deploy-01c-mock-1 "$json")
+  [[ $parsed == *$'\tcustombr0\t'* ]]
+  if MOCK_IP_LINK_JSON='[{"ifname":"wrongbr0","linkinfo":{"info_kind":"bridge"},"addr_info":[{"local":"172.18.0.1"}] }]' test_network_metadata "$metadata_id" deploy-01c-mock-1 "$json" >/dev/null 2>&1; then
+    echo 'network metadata accepted an unrelated bridge interface' >&2
+    exit 1
+  fi
+  if MOCK_IP_FAIL=1 test_network_metadata "$metadata_id" deploy-01c-mock-1 "$json" >/dev/null 2>&1; then
+    echo 'network metadata accepted a failed bridge inspection' >&2
+    exit 1
+  fi
+  if test_network_metadata "$metadata_id" deploy-01c-mock-1 "[{\"Id\":\"$metadata_id\",\"Name\":\"deploy-01c-mock-1\",\"Driver\":\"bridge\",\"IPAM\":{\"Config\":[]}}]" >/dev/null 2>&1; then
+    echo 'network metadata accepted invalid IPAM' >&2
+    exit 1
+  fi
+  MOCK_DOCKER_DETAIL_NETWORKS=1 snapshot_test_network_details "$tmp/network-details"
+  grep -q $'^a1b2c3d4e5f60000000000000000000000000000000000000000000000000000\tdeploy-01c-mock-1\tbridge\tbr-a1b2c3d4e5f6\t172.18.0.0/16\t$' "$tmp/network-details"
+else
+  echo 'NETWORK_METADATA_JQ_CASES=NOT_RUN (jq unavailable)'
+fi
 for inventory in 'deploy-01c-run-1' 'suanjie-private-project' 'suanjie-smoke-run' 'anonymous-volume com.docker.compose.project=suanjie-private-project'; do
   printf '%s\n' "$inventory" > "$tmp/resource-inventory"
   [[ $(test_resource_inventory "$tmp/resource-inventory") == PRESENT ]]

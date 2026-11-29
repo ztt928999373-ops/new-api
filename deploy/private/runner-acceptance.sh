@@ -92,26 +92,64 @@ mock_container=
 mock_network=
 ipv6_container=
 ipv6_network=
+mock_container_created=0
+mock_network_created=0
+ipv6_container_created=0
+ipv6_network_created=0
+resource_present() {
+  local kind=$1 name=$2 listing rc
+  case $kind in
+    container) listing=$(docker_local ps -a --format '{{.Names}}' 2>/dev/null) || return 2 ;;
+    network) listing=$(docker_local network ls --format '{{.Name}}' 2>/dev/null) || return 2 ;;
+    *) return 2 ;;
+  esac
+  if grep -Fqx -- "$name" <<< "$listing"; then return 0; else rc=$?; fi
+  (( rc == 1 )) && return 1
+  return 2
+}
+cleanup_docker_resource() {
+  local kind=$1 name=$2 created_var=$3 present_rc remove_rc
+  [[ ${!created_var:-0} == 1 ]] || { record "${kind^^}_RESOURCE_NOT_CREATED"; return 0; }
+  if resource_present "$kind" "$name"; then
+    :
+  else
+    present_rc=$?
+    if (( present_rc == 1 )); then
+      record "${kind^^}_RESOURCE_ALREADY_ABSENT"
+      printf -v "$created_var" 0
+      return 0
+    fi
+    record "${kind^^}_CLEANUP_INSPECTION_FAILED EXIT=$present_rc"
+    return 1
+  fi
+  if [[ $kind == container ]]; then docker_local rm -f "$name" >/dev/null 2>&1; else docker_local network rm "$name" >/dev/null 2>&1; fi
+  remove_rc=$?
+  if resource_present "$kind" "$name"; then
+    record "${kind^^}_DELETE_FAILED EXIT=$remove_rc RESOURCE_REMAINS"
+    return 1
+  else
+    present_rc=$?
+    if (( present_rc == 1 )); then
+      if (( remove_rc == 0 )); then
+        record "${kind^^}_CLEANUP=REMOVED"
+        printf -v "$created_var" 0
+        return 0
+      fi
+      record "${kind^^}_DELETE_FAILED EXIT=$remove_rc RESOURCE_ABSENT_AFTER_ERROR"
+      return 1
+    fi
+    record "${kind^^}_CLEANUP_INSPECTION_FAILED EXIT=$present_rc"
+    return 1
+  fi
+}
 cleanup() {
   local rc=$?
   set +e
   record 'HOST_INSTALLATION_ROLLBACK=NOT_RUN (runner disposal is not package rollback)'
-  if [[ -n ${mock_container:-} ]]; then
-    docker_local rm -f "$mock_container" >/dev/null || cleanup_rc=1
-    docker_local inspect "$mock_container" >/dev/null 2>&1 && cleanup_rc=1
-  fi
-  if [[ -n ${ipv6_container:-} ]]; then
-    docker_local rm -f "$ipv6_container" >/dev/null || cleanup_rc=1
-    docker_local inspect "$ipv6_container" >/dev/null 2>&1 && cleanup_rc=1
-  fi
-  if [[ -n ${mock_network:-} ]]; then
-    docker_local network rm "$mock_network" >/dev/null || cleanup_rc=1
-    docker_local network inspect "$mock_network" >/dev/null 2>&1 && cleanup_rc=1
-  fi
-  if [[ -n ${ipv6_network:-} ]]; then
-    docker_local network rm "$ipv6_network" >/dev/null || cleanup_rc=1
-    docker_local network inspect "$ipv6_network" >/dev/null 2>&1 && cleanup_rc=1
-  fi
+  [[ -z ${mock_container:-} ]] || cleanup_docker_resource container "$mock_container" mock_container_created || cleanup_rc=1
+  [[ -z ${ipv6_container:-} ]] || cleanup_docker_resource container "$ipv6_container" ipv6_container_created || cleanup_rc=1
+  [[ -z ${mock_network:-} ]] || cleanup_docker_resource network "$mock_network" mock_network_created || cleanup_rc=1
+  [[ -z ${ipv6_network:-} ]] || cleanup_docker_resource network "$ipv6_network" ipv6_network_created || cleanup_rc=1
   if (( created_deploy_user )); then
     sudo userdel deploy-acceptance >/dev/null || cleanup_rc=1
     id deploy-acceptance >/dev/null 2>&1 && cleanup_rc=1
@@ -380,13 +418,12 @@ for asset in init-db.sql smoke.mjs log-retention.sh persistence-acceptance.sh te
   [[ -r $here/$asset && ! -L $here/$asset ]] || fail "Required reviewed asset is not a readable regular file: $asset"
 done
 
-bash "$here/manage.sh" build
-
 mock_network="deploy-01c-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 mock_container="$mock_network-mock"
 mock_port=39127
 ipv6_network="deploy-01c-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-ipv6"
 docker_local network create "$mock_network" >/dev/null
+mock_network_created=1
 snapshot_network_state first-network-init
 docker_local run -d --name "$mock_container" --network "$mock_network" \
   -p "127.0.0.1:$mock_port:8080" \
@@ -394,6 +431,7 @@ docker_local run -d --name "$mock_container" --network "$mock_network" \
   -v "$here/smoke.mjs:/fixture/smoke.mjs:ro" \
   oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d \
   bun /fixture/smoke.mjs mock >/dev/null
+mock_container_created=1
 for attempt in {1..30}; do
   if curl --fail --silent --show-error "http://127.0.0.1:$mock_port/health" >/dev/null; then break; fi
   (( attempt < 30 )) || fail 'Loopback-published mock did not become healthy.'
@@ -417,18 +455,22 @@ done < <(ip -o -6 addr show scope global | awk '{split($4,address,"/");print add
 if (( non_loopback_v6 > 0 )); then record "LOOPBACK_PUBLISH_IPV6_NON_LOOPBACK=NOT_REACHABLE PROBES=$non_loopback_v6"; else record 'LOOPBACK_PUBLISH_IPV6_NON_LOOPBACK=NOT_OBSERVED PROBES=0'; fi
 docker_local rm -f "$mock_container" >/dev/null
 mock_container=
+mock_container_created=0
 docker_local network rm "$mock_network" >/dev/null
 mock_network=
+mock_network_created=0
 ipv6_network="deploy-01c-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-ipv6"
 ipv6_container="${ipv6_network}-server"
 snapshot_network_state before-ipv6-network
 docker_local network create --ipv6 --internal --subnet fd42:1c::/64 "$ipv6_network" >/dev/null
+ipv6_network_created=1
 snapshot_network_state ipv6-network-created
 docker_local network inspect "$ipv6_network" | jq -e '.[0] | .EnableIPv6 == true and any(.IPAM.Config[]?; .Subnet == "fd42:1c::/64")' >/dev/null || fail 'Docker IPv6 network lacks the expected subnet.'
 docker_local run -d --name "$ipv6_container" --network "$ipv6_network" --ip6 fd42:1c::10 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d \
   bun -e 'Bun.serve({hostname:"::",port:8081,fetch:()=>new Response("ipv6-local-ok")})' >/dev/null
+ipv6_container_created=1
 ipv6_connected=0
 for attempt in {1..30}; do
   if docker_local run --rm --network "$ipv6_network" oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d \
@@ -447,10 +489,22 @@ record 'DOCKER_IPV6_HOST_PUBLICATION=NONE (not an Internet reachability test)'
 docker_local rm -f "$ipv6_container" >/dev/null
 docker_local inspect "$ipv6_container" >/dev/null 2>&1 && fail 'IPv6 test container remained after cleanup.'
 ipv6_container=
+ipv6_container_created=0
 docker_local network rm "$ipv6_network" >/dev/null
 docker_local network inspect "$ipv6_network" >/dev/null 2>&1 && fail 'IPv6 test network remained after cleanup.'
 ipv6_network=
+ipv6_network_created=0
+snapshot_network_state pre-build-network-cleanup
+review_docker_global_initialization postinstall pre-build-network-cleanup || fail 'Docker global network initialization differs from the reviewed baseline.'
+compare_network_state postinstall first-network-init 1 || fail 'IPv4 test-network initialization differs from the reviewed transition.'
+compare_network_state first-network-init before-ipv6-network 1 || fail 'IPv4 test-network cleanup differs from the reviewed transition.'
+compare_network_state before-ipv6-network ipv6-network-created 1 || fail 'IPv6 test-network initialization differs from the reviewed transition.'
+compare_network_state ipv6-network-created pre-build-network-cleanup 1 || fail 'IPv6 test-network cleanup differs from the reviewed transition.'
+
+bash "$here/manage.sh" build
 snapshot_network_state pre-business
+review_docker_global_initialization postinstall pre-business || fail 'Post-build Docker network state differs from the reviewed baseline.'
+network_review_reported=1
 
 if id deploy-acceptance >/dev/null 2>&1; then fail 'Unexpected pre-existing deploy-acceptance account.'; fi
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin deploy-acceptance
