@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 set +x
 
-readonly log_dir=/data/logs
+readonly log_dir=${LOG_RETENTION_DIR:-/data/logs}
 readonly max_age_minutes=43200
 readonly max_bytes=209715200
 

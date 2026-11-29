@@ -28,7 +28,7 @@ if (process.argv[2] === 'mock') {
   } });
 } else if (process.argv[2] === 'initialize-root') {
   try {
-    console.log(JSON.stringify(await initializeRoot()));
+    await initializeRootCommand();
   } catch {
     console.error('FAIL: synthetic Root initialization; response bodies and raw errors are omitted.');
     process.exitCode = 1;
@@ -80,33 +80,33 @@ export async function requestWithStatus(path, { body, bearer } = {}) {
   return { status: res.status, body: await res.json() };
 }
 
-export async function loginRoot(username, password, setStage = () => {}) {
+export async function loginRoot(username, password, setStage = () => {}, reportStage = console.log) {
   setStage('LOGIN_ENCRYPTION_KEY');
   const { data: key, success } = await request('/api/user/login/encryption-key');
   requireCondition(success === true && key?.enabled === true && typeof key.kid === 'string');
-  console.log('PASS: LOGIN_ENCRYPTION_KEY');
+  reportStage('LOGIN_ENCRYPTION_KEY');
   setStage('PASSWORD_ENCRYPTION');
   const encrypted = publicEncrypt({ key: key.public_key, oaepHash: 'sha256', padding: constants.RSA_PKCS1_OAEP_PADDING }, Buffer.from(password));
-  console.log('PASS: PASSWORD_ENCRYPTION');
+  reportStage('PASSWORD_ENCRYPTION');
   setStage('ROOT_LOGIN_HTTP_STATUS');
   const loginResponse = await requestWithStatus('/api/user/login', { body: { username, password_encrypted: encrypted.toString('base64'), encryption_key_id: key.kid } });
   requireCondition(loginResponse.status === 200);
-  console.log(`PASS: ROOT_LOGIN_HTTP_STATUS=${loginResponse.status}`);
+  reportStage(`ROOT_LOGIN_HTTP_STATUS=${loginResponse.status}`);
   setStage('ROOT_LOGIN_SUCCESS');
   const login = loginResponse.body;
   requireCondition(login.success === true && typeof login.data?.access_token === 'string' && login.data.access_token.length > 0);
-  console.log('PASS: ROOT_LOGIN_SUCCESS');
+  reportStage('ROOT_LOGIN_SUCCESS');
   setStage('ACCESS_TOKEN_ISSUED');
   const bearer = login.data.access_token;
-  console.log('PASS: ACCESS_TOKEN_ISSUED');
+  reportStage('ACCESS_TOKEN_ISSUED');
   setStage('ROOT_SELF_IDENTITY');
   const who = await request('/api/user/self', { bearer });
   requireCondition(who.success === true && who.data?.username === username && who.data?.role === 100);
-  console.log('PASS: ROOT_SELF_IDENTITY');
+  reportStage('ROOT_SELF_IDENTITY');
   return bearer;
 }
 
-async function initializeRoot() {
+export async function initializeRoot(reportStage = () => {}) {
   const health = await request('/api/status');
   const initial = await request('/api/setup');
   requireCondition(health.success === true && health.data.register_enabled === false &&
@@ -116,8 +116,13 @@ async function initializeRoot() {
   const setup = { username, password, confirmPassword: password, SelfUseModeEnabled: false, DemoSiteEnabled: false };
   requireCondition((await request('/api/setup', { body: setup })).success === true);
   requireCondition((await request('/api/setup', { body: setup })).success === false);
-  await loginRoot(username, password);
+  await loginRoot(username, password, () => {}, stage => reportStage(stage));
   return { username, password };
+}
+
+export async function initializeRootCommand(writeStdout = value => console.log(value), writeDiagnostic = value => console.error(value)) {
+  const credentials = await initializeRoot(stage => writeDiagnostic(`PASS: ${stage}`));
+  writeStdout(JSON.stringify(credentials));
 }
 
 export async function verifyExistingRoot(credentials, setStage = () => {}) {

@@ -183,9 +183,17 @@ GITHUB_RUN_ATTEMPT=1
 mkdir -p "$raw"
 docker_local() { docker --host unix:///var/run/docker.sock "$@"; }
 record() { printf '%s\n' "$*"; }
+record_sanitized_rule_diff() { record "SANITIZED_DIFF=$1"; sanitize_rule_diff "$2"; }
 snapshot_output=$(snapshot_network_state good)
 grep -q '^NETWORK_TEST_RESOURCES_AT_good=NONE$' <<< "$snapshot_output"
 grep -q '^NETWORK_STATE_SNAPSHOT=good$' <<< "$snapshot_output"
+for inventory in 'deploy-01c-run-1' 'suanjie-private-project' 'suanjie-smoke-run' 'anonymous-volume com.docker.compose.project=suanjie-private-project'; do
+  printf '%s\n' "$inventory" > "$tmp/resource-inventory"
+  [[ $(test_resource_inventory "$tmp/resource-inventory") == PRESENT ]]
+done
+grep() { return 2; }
+if test_resource_inventory "$tmp/resource-inventory" >/dev/null 2>&1; then echo 'resource grep error was treated as a clean inventory' >&2; exit 1; else [[ $? == 2 ]]; fi
+unset -f grep
 snapshot_network_state good-after >/dev/null
 compare_output=$(compare_network_state good good-after)
 grep -q 'NETWORK_PHASE_good_TO_good-after_IPTABLES-V4=UNCHANGED' <<< "$compare_output"
@@ -197,35 +205,86 @@ fi
 printf '*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n' > "$raw/network-good-after/iptables-v4"
 cp -a "$raw/network-good" "$raw/network-transient"
 printf 'transient\n' > "$raw/network-transient/.complete"
-printf '*filter\n:INPUT ACCEPT [0:0]\n:DOCKER-USER - [0:0]\n-A DOCKER-USER -i br-test -j RETURN\nCOMMIT\n' > "$raw/network-transient/iptables-v4"
-compare_network_state good network-transient 1 >/dev/null 2>&1 && {
-  echo 'unexpected Docker firewall policy change was accepted' >&2
-  exit 1
-}
+printf '*filter\n:INPUT ACCEPT [0:0]\n:DOCKER-FORWARD - [0:0]\n[0:0] -A DOCKER-FORWARD -i br-a1b2c3d4e5f6 -o br-a1b2c3d4e5f6 -j ACCEPT\nCOMMIT\n' > "$raw/network-transient/iptables-v4"
+printf 'deploy-01c-mock-1\n' > "$raw/network-transient/test-networks"
+compare_network_state good transient 1 >/dev/null
+printf 'unrelated-network\n' > "$raw/network-transient/test-networks"
+if compare_network_state good transient 1 >/dev/null 2>&1; then echo 'unrelated transient resource was accepted' >&2; exit 1; fi
+printf 'deploy-01c-mock-1\n' > "$raw/network-transient/test-networks"
 printf '*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp -j DROP\nCOMMIT\n' > "$raw/network-transient/iptables-v4"
-if compare_network_state good network-transient 1 >/dev/null 2>&1; then
+if compare_network_state good transient 1 >/dev/null 2>&1; then
   echo 'unexpected non-Docker firewall policy transition was accepted' >&2
   exit 1
 fi
 
-for phase in init-before init-after; do mkdir -p "$raw/network-$phase"; printf '%s\n' "$phase" > "$raw/network-$phase/.complete"; done
-printf '*raw\nCOMMIT\n*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n' > "$raw/network-init-before/iptables-v4"
-printf '*raw\n:PREROUTING ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n' > "$raw/network-init-after/iptables-v4"
-printf '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n' > "$raw/network-init-before/iptables-v6"
-printf '*filter\n:FORWARD DROP [0:0]\nCOMMIT\n' > "$raw/network-init-after/iptables-v6"
-printf 'table inet filter { chain input { policy accept; } }\n' > "$raw/network-init-before/nft"
-cp "$raw/network-init-before/nft" "$raw/network-init-after/nft"
-printf 'net.ipv6.conf.all.forwarding=0\nnet.ipv6.conf.default.forwarding=0\n' > "$raw/network-init-before/sysctls"
-printf 'net.ipv6.conf.all.forwarding=1\nnet.ipv6.conf.default.forwarding=1\n' > "$raw/network-init-after/sysctls"
-for file in services listeners test-containers test-networks test-volumes; do : > "$raw/network-init-before/$file"; : > "$raw/network-init-after/$file"; done
-initialization_output=$(review_docker_global_initialization init-before init-after)
+make_network_fixture() {
+  local phase=$1 v4=$2 v6=$3 nft=$4 all_forwarding=$5 default_forwarding=$6
+  local path="$raw/network-$phase"
+  mkdir -m 700 -p "$path"
+  printf '%s\n' "$phase" > "$path/.complete"
+  printf '%b\n' "$v4" > "$path/iptables-v4"
+  printf '%b\n' "$v6" > "$path/iptables-v6"
+  printf '%b\n' "$nft" > "$path/nft"
+  printf 'net.ipv4.ip_forward=0\nnet.ipv6.conf.all.forwarding=%s\nnet.ipv6.conf.default.forwarding=%s\nnet.ipv6.conf.all.disable_ipv6=0\nnet.bridge.bridge-nf-call-iptables=UNAVAILABLE\nnet.bridge.bridge-nf-call-ip6tables=UNAVAILABLE\n' "$all_forwarding" "$default_forwarding" > "$path/sysctls"
+  printf 'docker=active\ncontainerd=active\nufw=NOT_INSTALLED\nssh=active\naliyun=active\ncloudmonitor=active\n' > "$path/services"
+  printf 'tcp LISTEN 127.0.0.1:22\n' > "$path/listeners"
+  : > "$path/test-containers"
+  : > "$path/test-networks"
+  : > "$path/test-volumes"
+}
+
+make_network_fixture postinstall '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' 'table ip6 filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy accept;\n }\n}' 0 0
+make_network_fixture first-network-init '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' 'table ip6 filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy accept;\n }\n}' 0 0
+printf 'deploy-01c-mock-1\n' > "$raw/network-first-network-init/test-networks"
+make_network_fixture pre-business '*raw\n:PREROUTING ACCEPT [COUNTERS]\n:OUTPUT ACCEPT [COUNTERS]\nCOMMIT\n*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' '*filter\n:FORWARD DROP [COUNTERS]\nCOMMIT' 'table ip6 filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy drop;\n }\n}\ntable ip raw {\n chain PREROUTING {\n  type filter hook prerouting priority raw; policy accept;\n }\n}' 1 1
+cp -a "$raw/network-pre-business" "$raw/network-after-cleanup"
+printf '%s\n' after-cleanup > "$raw/network-after-cleanup/.complete"
+initialization_output=$(review_docker_global_initialization postinstall pre-business)
 grep -q 'DOCKER_GLOBAL_INITIALIZATION_REVIEW=PASS' <<< "$initialization_output"
-printf '%s\n' '-A INPUT -p tcp -j ACCEPT' >> "$raw/network-init-after/iptables-v4"
-if review_docker_global_initialization init-before init-after >/dev/null 2>&1; then
-  echo 'unexpected Docker initialization policy change was accepted' >&2
-  exit 1
-fi
-sed -i '$d' "$raw/network-init-after/iptables-v4"
+grep -q 'DOCKER_GLOBAL_INITIALIZATION_TEST-VOLUMES=UNCHANGED' <<< "$initialization_output"
+compare_network_state postinstall first-network-init 1 >/dev/null
+compare_network_state postinstall pre-business 1 >/dev/null
+cp -a "$raw/network-pre-business" "$raw/network-before-ipv6-network"
+printf 'before-ipv6-network\n' > "$raw/network-before-ipv6-network/.complete"
+cp -a "$raw/network-before-ipv6-network" "$raw/network-ipv6-network-created"
+printf 'ipv6-network-created\n' > "$raw/network-ipv6-network-created/.complete"
+printf 'deploy-01c-mock-1\n' > "$raw/network-ipv6-network-created/test-networks"
+printf '%s\n' '[COUNTERS] -A DOCKER-FORWARD -i br-0123456789ab -o br-0123456789ab -j ACCEPT' >> "$raw/network-ipv6-network-created/iptables-v4"
+printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -s 172.18.0.0/16 -o br-0123456789ab -j DROP' >> "$raw/network-ipv6-network-created/iptables-v4"
+printf '%s\n' '[COUNTERS] -A DOCKER-FORWARD -i br-0123456789ab -o br-0123456789ab -j ACCEPT' >> "$raw/network-ipv6-network-created/iptables-v6"
+printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -s <IPV6>/64 ! -i br-0123456789ab -o br-0123456789ab -j DROP' >> "$raw/network-ipv6-network-created/iptables-v6"
+printf '%s\n' '        iifname "br-0123456789ab" oifname "br-0123456789ab" counter packets COUNTER bytes COUNTER accept' >> "$raw/network-ipv6-network-created/nft"
+printf '%s\n' \
+  '        ip saddr != 172.18.0.0/16 oifname "br-0123456789ab" counter packets COUNTER bytes COUNTER drop' \
+  '        ip daddr != 172.18.0.0/16 iifname "br-0123456789ab" counter packets COUNTER bytes COUNTER drop' \
+  '        ip6 saddr != fd42:1c::/64 iifname != "br-0123456789ab" oifname "br-0123456789ab" counter packets COUNTER bytes COUNTER drop' \
+  '        ip6 daddr != fd42:1c::/64 iifname "br-0123456789ab" oifname != "br-0123456789ab" counter packets COUNTER bytes COUNTER drop' >> "$raw/network-ipv6-network-created/nft"
+compare_network_state before-ipv6-network ipv6-network-created 1 >/dev/null
+compare_network_state ipv6-network-created pre-business 1 >/dev/null
+compare_network_state pre-business after-cleanup
+verify_business_resources_clean
+
+for family in iptables-v4 iptables-v6 nft; do
+  cp "$raw/network-pre-business/$family" "$tmp/$family.expected"
+done
+printf '%s\n' '-A INPUT -p tcp -j ACCEPT' >> "$raw/network-pre-business/iptables-v4"
+if review_docker_global_initialization postinstall pre-business >/dev/null 2>&1; then echo 'unknown IPv4 rule was accepted' >&2; exit 1; fi
+cp "$tmp/iptables-v4.expected" "$raw/network-pre-business/iptables-v4"
+printf '%s\n' ':INPUT DROP [COUNTERS]' >> "$raw/network-pre-business/iptables-v6"
+if review_docker_global_initialization postinstall pre-business >/dev/null 2>&1; then echo 'unknown IPv6 policy was accepted' >&2; exit 1; fi
+cp "$tmp/iptables-v6.expected" "$raw/network-pre-business/iptables-v6"
+printf '%s\n' '  counter packets COUNTER bytes COUNTER drop' >> "$raw/network-pre-business/nft"
+if review_docker_global_initialization postinstall pre-business >/dev/null 2>&1; then echo 'unknown nftables rule was accepted' >&2; exit 1; fi
+cp "$tmp/nft.expected" "$raw/network-pre-business/nft"
+printf '%s\n' '  type filter hook input priority filter; policy drop;' >> "$raw/network-pre-business/nft"
+if review_docker_global_initialization postinstall pre-business >/dev/null 2>&1; then echo 'unknown nftables chain policy was accepted' >&2; exit 1; fi
+cp "$tmp/nft.expected" "$raw/network-pre-business/nft"
+sed -i 's/net.ipv6.conf.all.forwarding=1/net.ipv6.conf.all.forwarding=2/' "$raw/network-pre-business/sysctls"
+if review_docker_global_initialization postinstall pre-business >/dev/null 2>&1; then echo 'unknown sysctl change was accepted' >&2; exit 1; fi
+sed -i 's/net.ipv6.conf.all.forwarding=2/net.ipv6.conf.all.forwarding=1/' "$raw/network-pre-business/sysctls"
+rm "$raw/network-pre-business/nft"
+if review_docker_global_initialization postinstall pre-business >/dev/null 2>&1; then echo 'incomplete initialization snapshot was accepted' >&2; exit 1; fi
+cp "$tmp/nft.expected" "$raw/network-pre-business/nft"
 
 if snapshot_output=$(MOCK_IPTABLES_FAIL=1 snapshot_network_state iptables-failed 2>&1); then
   echo 'iptables-save failure was accepted' >&2

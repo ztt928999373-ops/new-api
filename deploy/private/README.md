@@ -1,6 +1,8 @@
 # 算介 API：Ubuntu 24.04 单节点私有部署（DEPLOY-02）
 
-**先跑合成验收，再决定是否启动私有实例。** 当前只交付资产，不代表真实镜像构建、容器启动或恢复已通过。应用源码固定为已合并的 `product/v1` 提交 `6132c5d8cb5d95e28a6444af4def7da780c2776f`。部署候选在 `codex/deploy-01c-actions` 分支，通过 PR #66 以 Draft 状态审核；运行验收前必须由所有者审核 PR 当前精确 HEAD、将 PR 标记为 Ready，并在该 SHA 上添加 `deploy-01c-run-approved` 标签。新提交不会继承旧 SHA 的授权，分支名本身不是执行批准。本分支只包含部署资产，不使用根目录 Compose、官方应用 `latest`、旧 D3 SQLite 镜像或资金候选版本。
+**先跑合成验收，再决定是否启动私有实例。** 当前只交付资产，不代表真实镜像构建、容器启动或恢复已通过。应用源码固定为已合并的 `product/v1` 提交 `6132c5d8cb5d95e28a6444af4def7da780c2776f`。部署候选在 `codex/deploy-01c-actions` 分支，通过 PR #66 审核；运行验收前必须由所有者审核 PR 当前精确 HEAD、将 PR 标记为 Ready，并在该 SHA 上添加 `deploy-01c-run-approved` 标签。新提交不会继承旧 SHA 的授权，分支名本身不是执行批准。本分支只包含部署资产，不使用根目录 Compose、官方应用 `latest`、旧 D3 SQLite 镜像或资金候选版本。
+
+Hosted Runner 网络验收分别记录 Docker 安装后基线、网络初始化中间快照、首次网络测试结束后的 `pre-business` 基线和业务清理后的快照。Docker 全局初始化只审核 `postinstall` 到 `pre-business` 的最终持久差异；中间快照中的临时变化只接受已核验的 Docker IPv6 初始化差异、精确 Docker 桥接规则形态及本次 run 的测试资源名；业务清理要求 `pre-business` 与 `after-cleanup` 的防火墙、sysctl、服务、监听及资源清单严格无差异。完整证据缺失或存在未知变化即失败。该流程不代表宿主软件包回滚。Root 初始化容器 stdout 仅承载单个凭据 JSON，阶段诊断仅写 stderr；凭据文件须为宿主 UID/GID 所有、0600 且恢复容器只读挂载，报告不包含凭据值。
 
 ## 1. 私有隧道测试与公网生产门禁
 

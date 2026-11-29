@@ -128,7 +128,8 @@ cleanup() {
     if [[ -f $raw/network-postinstall/.complete && -f $raw/network-first-network-init/.complete && -f $raw/network-pre-business/.complete ]]; then
       network_review_reported=1
       snapshot_network_state after-cleanup || cleanup_rc=1
-      review_docker_global_initialization postinstall first-network-init || cleanup_rc=1
+      review_docker_global_initialization postinstall pre-business || cleanup_rc=1
+      compare_network_state postinstall first-network-init 1 || cleanup_rc=1
       compare_network_state first-network-init pre-business 1 || cleanup_rc=1
       compare_network_state before-ipv6-network ipv6-network-created 1 || cleanup_rc=1
       compare_network_state ipv6-network-created pre-business 1 || cleanup_rc=1
@@ -170,6 +171,7 @@ trap cleanup EXIT
 bash "$here/test-runner-acceptance-helpers.sh" || fail 'Runner acceptance helper tests failed.'
 node "$here/test-smoke-root.mjs" || fail 'Root login and restored-state mock tests failed.'
 bash "$here/test-persistence-acceptance-cleanup.sh" || fail 'Persistence cleanup helper tests failed.'
+bash "$here/test-log-retention.sh" || fail 'Persistent log maintenance mock tests failed.'
 
 source_matches=$(sudo grep -RIlE 'download\.docker\.com/linux/ubuntu' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null || true)
 source_reused=0
@@ -374,7 +376,7 @@ jq -e '
 ' "$raw/private-compose.json" >/dev/null || fail 'Rendered private Compose config violates network, loopback, or log-retention constraints.'
 record 'PRIVATE_COMPOSE_LOOPBACK_DB_ISOLATION_AND_LOG_LIMITS=PASS'
 
-for asset in init-db.sql smoke.mjs log-retention.sh persistence-acceptance.sh; do
+for asset in init-db.sql smoke.mjs log-retention.sh persistence-acceptance.sh test-log-retention.sh; do
   [[ -r $here/$asset && ! -L $here/$asset ]] || fail "Required reviewed asset is not a readable regular file: $asset"
 done
 

@@ -69,7 +69,12 @@ run_root_acceptance() {
   if [[ $mode == initialize ]]; then
     docker_local run --rm --network "${project}_edge" --read-only --cap-drop ALL --security-opt no-new-privileges \
       -v "$here/smoke.mjs:/fixture/smoke.mjs:ro" "$bun_image" bun /fixture/smoke.mjs initialize-root > "$output"
-    chmod 600 "$output"
+    chmod 600 "$output" || fail 'CREDENTIAL_FILE_READ: could not secure the generated credential file.'
+    mode_bits=$(stat -c '%a' "$output") || fail 'CREDENTIAL_FILE_READ: could not inspect credential file permissions.'
+    [[ $mode_bits == 600 ]] || fail 'CREDENTIAL_FILE_READ: generated credential file mode is not 600.'
+    jq -e 'type == "object" and keys == ["password", "username"] and (.username | type == "string" and length > 0) and (.password | type == "string" and length > 0)' "$output" >/dev/null \
+      || fail 'CREDENTIAL_JSON_PARSE: initialization stdout is not one valid credential JSON object.'
+    record 'CREDENTIAL_JSON_PARSE=PASS INITIALIZATION_STDOUT=ONE_OBJECT MODE=600'
   else
     [[ -f $output && ! -L $output ]] || fail 'CREDENTIAL_FILE_READ: credential file is missing or unsafe.'
     mode_bits=$(stat -c '%a' "$output") || fail 'CREDENTIAL_FILE_READ: could not inspect credential file permissions.'
@@ -101,6 +106,8 @@ db_volume="${original_project}_pg-data"
 docker_local run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   -v "$app_volume:/data" --entrypoint /bin/bash "$pg_image" -eu -c 'printf "%s" "$1" > /data/.deploy-acceptance-marker' bash "$marker"
 original_volumes=$(docker_local volume inspect --format '{{.Name}} {{.Mountpoint}}' "$app_volume" "$db_volume" | sort)
+original_db_marker=$(compose_state "$original" "$here/compose.yml" exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -Atqc "SELECT value FROM deploy_acceptance_marker"')
+original_file_marker=$(docker_local run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -v "$app_volume:/data:ro" --entrypoint /bin/bash "$pg_image" -eu -c 'cat /data/.deploy-acceptance-marker')
 
 bash "$manager" stop-app "$original"
 compose_state "$original" "$here/compose.yml" rm -f app >/dev/null
@@ -150,6 +157,10 @@ done
 jq -e '.success == true and .data.register_enabled == false' "$root/restored-status.json" >/dev/null || fail 'Restored app registration is not closed.'
 run_root_acceptance "$restored" login
 record 'RESTORED_ROOT_LOGIN_AND_PRIVATE_ACCESS_FLAGS=PASS'
+original_db_marker_after_restore=$(compose_state "$original" "$here/compose.yml" exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -Atqc "SELECT value FROM deploy_acceptance_marker"')
+original_file_marker_after_restore=$(docker_local run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -v "$app_volume:/data:ro" --entrypoint /bin/bash "$pg_image" -eu -c 'cat /data/.deploy-acceptance-marker')
+[[ $original_db_marker_after_restore == "$original_db_marker" && $original_file_marker_after_restore == "$original_file_marker" ]] || fail 'Restore changed or lost original instance marker data.'
+record 'ORIGINAL_INSTANCE_MARKERS_UNCHANGED_AFTER_RESTORE=PASS'
 [[ $(docker_local volume inspect --format '{{.Name}} {{.Mountpoint}}' "$app_volume" "$db_volume" | sort) == "$original_volume_snapshot" ]] || fail 'Restore modified original volumes.'
 record 'MANAGE_BACKUP_RESTORE_NEW_PROJECT_NEW_VOLUMES_AND_SYNTHETIC_DATA=PASS'
 
