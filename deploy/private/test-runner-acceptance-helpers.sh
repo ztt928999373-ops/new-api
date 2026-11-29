@@ -160,7 +160,18 @@ case $1 in
   --host) shift 2 ;;
 esac
 case $1 in
-  ps|network) exit 0 ;;
+  ps)
+    [[ ${MOCK_DOCKER_RESIDUE:-0} != 1 ]] || printf 'suanjie-private-deadbeef-app\n'
+    exit 0
+    ;;
+  network)
+    [[ ${MOCK_DOCKER_RESIDUE:-0} != 1 ]] || printf 'suanjie-private-deadbeef_default\n'
+    exit 0
+    ;;
+  volume)
+    [[ ${MOCK_DOCKER_RESIDUE:-0} != 1 ]] || printf 'suanjie-private-deadbeef_app-data\n'
+    exit 0
+    ;;
   *) exit 40 ;;
 esac
 EOF
@@ -173,11 +184,48 @@ mkdir -p "$raw"
 docker_local() { docker --host unix:///var/run/docker.sock "$@"; }
 record() { printf '%s\n' "$*"; }
 snapshot_output=$(snapshot_network_state good)
-grep -q '^NETWORK_TEST_RESOURCE_RESIDUE_AT_good=NONE$' <<< "$snapshot_output"
+grep -q '^NETWORK_TEST_RESOURCES_AT_good=NONE$' <<< "$snapshot_output"
 grep -q '^NETWORK_STATE_SNAPSHOT=good$' <<< "$snapshot_output"
 snapshot_network_state good-after >/dev/null
 compare_output=$(compare_network_state good good-after)
 grep -q 'NETWORK_PHASE_good_TO_good-after_IPTABLES-V4=UNCHANGED' <<< "$compare_output"
+printf '*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp -j DROP\nCOMMIT\n' > "$raw/network-good-after/iptables-v4"
+if compare_network_state good good-after >/dev/null 2>&1; then
+  echo 'unexpected persistent firewall policy change was accepted' >&2
+  exit 1
+fi
+printf '*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n' > "$raw/network-good-after/iptables-v4"
+cp -a "$raw/network-good" "$raw/network-transient"
+printf 'transient\n' > "$raw/network-transient/.complete"
+printf '*filter\n:INPUT ACCEPT [0:0]\n:DOCKER-USER - [0:0]\n-A DOCKER-USER -i br-test -j RETURN\nCOMMIT\n' > "$raw/network-transient/iptables-v4"
+compare_network_state good network-transient 1 >/dev/null 2>&1 && {
+  echo 'unexpected Docker firewall policy change was accepted' >&2
+  exit 1
+}
+printf '*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp -j DROP\nCOMMIT\n' > "$raw/network-transient/iptables-v4"
+if compare_network_state good network-transient 1 >/dev/null 2>&1; then
+  echo 'unexpected non-Docker firewall policy transition was accepted' >&2
+  exit 1
+fi
+
+for phase in init-before init-after; do mkdir -p "$raw/network-$phase"; printf '%s\n' "$phase" > "$raw/network-$phase/.complete"; done
+printf '*raw\nCOMMIT\n*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n' > "$raw/network-init-before/iptables-v4"
+printf '*raw\n:PREROUTING ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n' > "$raw/network-init-after/iptables-v4"
+printf '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n' > "$raw/network-init-before/iptables-v6"
+printf '*filter\n:FORWARD DROP [0:0]\nCOMMIT\n' > "$raw/network-init-after/iptables-v6"
+printf 'table inet filter { chain input { policy accept; } }\n' > "$raw/network-init-before/nft"
+cp "$raw/network-init-before/nft" "$raw/network-init-after/nft"
+printf 'net.ipv6.conf.all.forwarding=0\nnet.ipv6.conf.default.forwarding=0\n' > "$raw/network-init-before/sysctls"
+printf 'net.ipv6.conf.all.forwarding=1\nnet.ipv6.conf.default.forwarding=1\n' > "$raw/network-init-after/sysctls"
+for file in services listeners test-containers test-networks test-volumes; do : > "$raw/network-init-before/$file"; : > "$raw/network-init-after/$file"; done
+initialization_output=$(review_docker_global_initialization init-before init-after)
+grep -q 'DOCKER_GLOBAL_INITIALIZATION_REVIEW=PASS' <<< "$initialization_output"
+printf '%s\n' '-A INPUT -p tcp -j ACCEPT' >> "$raw/network-init-after/iptables-v4"
+if review_docker_global_initialization init-before init-after >/dev/null 2>&1; then
+  echo 'unexpected Docker initialization policy change was accepted' >&2
+  exit 1
+fi
+sed -i '$d' "$raw/network-init-after/iptables-v4"
 
 if snapshot_output=$(MOCK_IPTABLES_FAIL=1 snapshot_network_state iptables-failed 2>&1); then
   echo 'iptables-save failure was accepted' >&2
@@ -195,6 +243,18 @@ fi
 rm "$raw/network-good-after/nft"
 if compare_network_state good good-after >/dev/null 2>&1; then
   echo 'comparison accepted an incomplete snapshot' >&2
+  exit 1
+fi
+snapshot_network_state after-cleanup >/dev/null
+verify_business_resources_clean
+if MOCK_DOCKER_RESIDUE=1 snapshot_network_state after-cleanup > "$tmp/residue-output"; then
+  grep -q 'NETWORK_TEST_RESOURCES_AT_after-cleanup=PRESENT' "$tmp/residue-output"
+  if verify_business_resources_clean >/dev/null 2>&1; then
+    echo 'business resource residue was accepted' >&2
+    exit 1
+  fi
+else
+  echo 'resource snapshot unexpectedly failed' >&2
   exit 1
 fi
 snapshot_network_state unreadable-source >/dev/null

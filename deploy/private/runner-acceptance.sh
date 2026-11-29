@@ -87,6 +87,7 @@ created_apt_keyring=0
 created_deploy_user=0
 tests_complete=0
 cleanup_rc=0
+network_review_reported=0
 mock_container=
 mock_network=
 ipv6_container=
@@ -94,6 +95,7 @@ ipv6_network=
 cleanup() {
   local rc=$?
   set +e
+  record 'HOST_INSTALLATION_ROLLBACK=NOT_RUN (runner disposal is not package rollback)'
   if [[ -n ${mock_container:-} ]]; then
     docker_local rm -f "$mock_container" >/dev/null || cleanup_rc=1
     docker_local inspect "$mock_container" >/dev/null 2>&1 && cleanup_rc=1
@@ -123,54 +125,32 @@ cleanup() {
     snapshot_sysctls "$raw/sysctls.after" || cleanup_rc=1
     snapshot_services "$raw/services.after" || cleanup_rc=1
     snapshot_listeners "$raw/listeners.after" || cleanup_rc=1
-    for family in iptables-v4 iptables-v6 nft; do
-      before="$raw/$family.postinstall" after="$raw/$family.after"
-      normalize_firewall "$family" "$before" "$raw/$family.before.normalized"
-      normalize_firewall "$family" "$after" "$raw/$family.after.normalized"
-      before="$raw/$family.before.normalized" after="$raw/$family.after.normalized"
-      if compare_files "$before" "$after" "$raw/$family.diff"; then
-        record "FIREWALL_${family}_AFTER_TEST_CLEANUP=$diff_result"
-        if [[ $diff_result == CHANGED ]]; then
-          record_sanitized_rule_diff "$family" "$raw/$family.diff"
-          cleanup_rc=1
-        fi
-      else
-        record "FIREWALL_${family}_AFTER_TEST_CLEANUP=ERROR"
-        cleanup_rc=1
-      fi
-    done
-    for snapshot in sysctls services listeners; do
-      if diff -u "$raw/$snapshot.postinstall" "$raw/$snapshot.after" > "$raw/$snapshot.cleanup.diff"; then
-        record "${snapshot^^}_AFTER_TEST_CLEANUP=UNCHANGED"
-      else
-        record "${snapshot^^}_AFTER_TEST_CLEANUP=CHANGED"
-        if [[ $snapshot == sysctls ]]; then
-          record_sysctl_changes "$raw/sysctls.postinstall" "$raw/sysctls.after"
-        fi
-        cleanup_rc=1
-      fi
-    done
-    if [[ -f $raw/network-postinstall/iptables-v4 && -f $raw/network-pre-business/iptables-v4 ]]; then
+    if [[ -f $raw/network-postinstall/.complete && -f $raw/network-first-network-init/.complete && -f $raw/network-pre-business/.complete ]]; then
+      network_review_reported=1
       snapshot_network_state after-cleanup || cleanup_rc=1
-      compare_network_state postinstall first-network-init || cleanup_rc=1
-      compare_network_state first-network-init pre-business || cleanup_rc=1
-      compare_network_state before-ipv6-network ipv6-network-created || cleanup_rc=1
-      compare_network_state ipv6-network-created pre-business || cleanup_rc=1
-      compare_network_state pre-business after-cleanup || cleanup_rc=1
-      compare_network_state postinstall after-cleanup || cleanup_rc=1
-      if [[ -s $raw/network-after-cleanup/test-containers || -s $raw/network-after-cleanup/test-networks ]]; then
-        record 'FINAL_TEST_NETWORK_RESOURCE_RESIDUE=DETECTED'
-        cleanup_rc=1
+      review_docker_global_initialization postinstall first-network-init || cleanup_rc=1
+      compare_network_state first-network-init pre-business 1 || cleanup_rc=1
+      compare_network_state before-ipv6-network ipv6-network-created 1 || cleanup_rc=1
+      compare_network_state ipv6-network-created pre-business 1 || cleanup_rc=1
+      if compare_network_state pre-business after-cleanup && verify_business_resources_clean; then
+        record 'BUSINESS_NETWORK_CLEANUP=PASS'
       else
-        record 'FINAL_TEST_NETWORK_RESOURCE_RESIDUE=NONE'
+        record 'BUSINESS_NETWORK_CLEANUP=FAIL_OR_UNKNOWN'
+        cleanup_rc=1
       fi
-      record 'DOCKER_GLOBAL_STATE_RESTORED_TO_POSTINSTALL_BASELINE=NOT_CLAIMED'
     else
-      record 'NETWORK_PHASE_SNAPSHOTS=INCOMPLETE'
+      network_review_reported=1
+      record 'DOCKER_GLOBAL_INITIALIZATION_REVIEW=UNKNOWN (required snapshots incomplete)'
+      record 'BUSINESS_NETWORK_CLEANUP=UNKNOWN (required snapshots incomplete)'
       cleanup_rc=1
     fi
   elif [[ -f $raw/iptables-v4.before ]]; then
     record 'POSTINSTALL_FIREWALL_BASELINE=NOT_CAPTURED'
+  fi
+  if (( network_review_reported == 0 )); then
+    record 'DOCKER_GLOBAL_INITIALIZATION_REVIEW=UNKNOWN (required snapshots incomplete)'
+    record 'BUSINESS_NETWORK_CLEANUP=UNKNOWN (required snapshots incomplete)'
+    cleanup_rc=1
   fi
   if (( cleanup_rc == 0 )); then record 'CLEANUP=PASS'; else record 'CLEANUP=FAIL'; fi
   if (( rc == 0 && cleanup_rc == 0 && tests_complete == 1 )); then
@@ -188,6 +168,7 @@ cleanup() {
 trap cleanup EXIT
 
 bash "$here/test-runner-acceptance-helpers.sh" || fail 'Runner acceptance helper tests failed.'
+node "$here/test-smoke-root.mjs" || fail 'Root login and restored-state mock tests failed.'
 bash "$here/test-persistence-acceptance-cleanup.sh" || fail 'Persistence cleanup helper tests failed.'
 
 source_matches=$(sudo grep -RIlE 'download\.docker\.com/linux/ubuntu' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null || true)

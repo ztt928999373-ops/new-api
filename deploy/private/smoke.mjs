@@ -1,6 +1,8 @@
 // Disposable fixture only, reachable solely on the internal Compose smoke network.
 import { constants, publicEncrypt, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const model = 'gpt-4o-mini'; // Existing gateway price; no pricing mutation.
 const upstreamKey = 'suanjie-synthetic-only-not-a-provider-key';
@@ -8,6 +10,7 @@ const message = 'Suanjie synthetic container smoke';
 const answer = 'suanjie-local-fixture-ok';
 const usage = { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 };
 
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 if (process.argv[2] === 'mock') {
   let count = 0;
   Bun.serve({ hostname: '0.0.0.0', port: 8080, maxRequestBodySize: 65536, async fetch(req) {
@@ -31,12 +34,16 @@ if (process.argv[2] === 'mock') {
     process.exitCode = 1;
   }
 } else if (process.argv[2] === 'login-existing') {
+  let stage = 'CREDENTIAL_FILE_READ';
   try {
-    const credentials = JSON.parse(await readFile(process.argv[3], 'utf8'));
-    await verifyExistingRoot(credentials);
-    console.log('PASS: restored Root login; registration and top-up remain closed');
+    const contents = await readFile(process.argv[3], 'utf8');
+    console.log('PASS: CREDENTIAL_FILE_READ');
+    stage = 'CREDENTIAL_JSON_PARSE';
+    const credentials = JSON.parse(contents);
+    console.log('PASS: CREDENTIAL_JSON_PARSE');
+    await verifyExistingRoot(credentials, value => { stage = value; });
   } catch {
-    console.error('FAIL: restored Root login or private access flags; credentials and response bodies are omitted.');
+    console.error(`FAIL: ${stage}; credentials and response bodies are omitted.`);
     process.exitCode = 1;
   }
 } else if (process.argv[2] === 'verify') {
@@ -51,6 +58,7 @@ if (process.argv[2] === 'mock') {
 } else {
   process.exitCode = 2;
 }
+}
 
 function requireCondition(condition) {
   if (!condition) throw new Error('Smoke contract failed.');
@@ -62,7 +70,7 @@ async function request(path, { body, bearer, accepted = [200] } = {}) {
   return result.body;
 }
 
-async function requestWithStatus(path, { body, bearer } = {}) {
+export async function requestWithStatus(path, { body, bearer } = {}) {
   const res = await fetch(`http://app:3000${path}`, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { 'Content-Type': 'application/json', ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) },
@@ -72,15 +80,29 @@ async function requestWithStatus(path, { body, bearer } = {}) {
   return { status: res.status, body: await res.json() };
 }
 
-async function loginRoot(username, password) {
+export async function loginRoot(username, password, setStage = () => {}) {
+  setStage('LOGIN_ENCRYPTION_KEY');
   const { data: key, success } = await request('/api/user/login/encryption-key');
   requireCondition(success === true && key?.enabled === true && typeof key.kid === 'string');
+  console.log('PASS: LOGIN_ENCRYPTION_KEY');
+  setStage('PASSWORD_ENCRYPTION');
   const encrypted = publicEncrypt({ key: key.public_key, oaepHash: 'sha256', padding: constants.RSA_PKCS1_OAEP_PADDING }, Buffer.from(password));
-  const login = await request('/api/user/login', { body: { username, password_encrypted: encrypted.toString('base64'), encryption_key_id: key.kid } });
+  console.log('PASS: PASSWORD_ENCRYPTION');
+  setStage('ROOT_LOGIN_HTTP_STATUS');
+  const loginResponse = await requestWithStatus('/api/user/login', { body: { username, password_encrypted: encrypted.toString('base64'), encryption_key_id: key.kid } });
+  requireCondition(loginResponse.status === 200);
+  console.log(`PASS: ROOT_LOGIN_HTTP_STATUS=${loginResponse.status}`);
+  setStage('ROOT_LOGIN_SUCCESS');
+  const login = loginResponse.body;
   requireCondition(login.success === true && typeof login.data?.access_token === 'string' && login.data.access_token.length > 0);
+  console.log('PASS: ROOT_LOGIN_SUCCESS');
+  setStage('ACCESS_TOKEN_ISSUED');
   const bearer = login.data.access_token;
+  console.log('PASS: ACCESS_TOKEN_ISSUED');
+  setStage('ROOT_SELF_IDENTITY');
   const who = await request('/api/user/self', { bearer });
   requireCondition(who.success === true && who.data?.username === username && who.data?.role === 100);
+  console.log('PASS: ROOT_SELF_IDENTITY');
   return bearer;
 }
 
@@ -98,23 +120,29 @@ async function initializeRoot() {
   return { username, password };
 }
 
-async function verifyExistingRoot(credentials) {
+export async function verifyExistingRoot(credentials, setStage = () => {}) {
   requireCondition(typeof credentials?.username === 'string' && typeof credentials?.password === 'string');
-  const bearer = await loginRoot(credentials.username, credentials.password);
+  const bearer = await loginRoot(credentials.username, credentials.password, setStage);
+  setStage('RESTORED_REGISTRATION_CLOSED');
   const health = await request('/api/status');
   requireCondition(health.success === true && health.data.register_enabled === false);
-  console.log('PASS: RESTORED_REGISTRATION_ENABLED=false');
+  console.log('PASS: RESTORED_REGISTRATION_CLOSED');
+  setStage('RESTORED_REGISTRATION_REJECTED');
   const registration = await request('/api/user/register', { body: { username: 'restore-denied', password: 'synthetic-invalid-registration-password', email: 'restore-denied@example.invalid' } });
   requireCondition(registration.success === false);
   console.log('PASS: RESTORED_REGISTRATION_REJECTED=true');
+  setStage('RESTORED_PAYMENT_COMPLIANCE');
   const topup = await requestWithStatus('/api/user/topup/info', { bearer });
   requireCondition(topup.status === 200);
   console.log('PASS: RESTORED_TOPUP_INFO_HTTP_STATUS=200');
   requireCondition(topup.body.success === true);
   requireCondition(topup.body.data?.payment_compliance_confirmed === false);
-  requireCondition(['online', 'stripe', 'creem', 'waffo', 'waffo_pancake']
-    .every(name => topup.body.data[`enable_${name}_topup`] === false));
-  console.log('PASS: RESTORED_PAYMENT_COMPLIANCE_CONFIRMED=false TOPUP_CHANNELS_DISABLED=true');
+  console.log('PASS: RESTORED_PAYMENT_COMPLIANCE');
+  setStage('RESTORED_TOPUP_CHANNELS_CLOSED');
+  for (const name of ['online', 'stripe', 'creem', 'waffo', 'waffo_pancake']) {
+    requireCondition(topup.body.data[`enable_${name}_topup`] === false);
+  }
+  console.log('PASS: RESTORED_TOPUP_CHANNELS_CLOSED');
 }
 
 async function mockCount() {

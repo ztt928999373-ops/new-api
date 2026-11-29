@@ -63,7 +63,7 @@ trap finish EXIT
 state_project() { sed -n 's/^PRIVATE_PROJECT=//p' "$1/.env"; }
 
 run_root_acceptance() {
-  local state=$1 mode=$2 project output
+  local state=$1 mode=$2 project output owner mode_bits
   project=$(state_project "$state")
   output="$root/root-credentials.json"
   if [[ $mode == initialize ]]; then
@@ -71,9 +71,13 @@ run_root_acceptance() {
       -v "$here/smoke.mjs:/fixture/smoke.mjs:ro" "$bun_image" bun /fixture/smoke.mjs initialize-root > "$output"
     chmod 600 "$output"
   else
-    docker_local run --rm --network "${project}_edge" --read-only --cap-drop ALL --security-opt no-new-privileges \
+    [[ -f $output && ! -L $output ]] || fail 'CREDENTIAL_FILE_READ: credential file is missing or unsafe.'
+    mode_bits=$(stat -c '%a' "$output") || fail 'CREDENTIAL_FILE_READ: could not inspect credential file permissions.'
+    [[ $mode_bits == 600 ]] || fail 'CREDENTIAL_FILE_READ: credential file mode is not 600.'
+    owner=$(stat -c '%u:%g' "$output") || fail 'CREDENTIAL_FILE_READ: could not inspect credential file ownership.'
+    docker_local run --rm --network "${project}_edge" --user "$owner" --read-only --cap-drop ALL --security-opt no-new-privileges \
       -v "$here/smoke.mjs:/fixture/smoke.mjs:ro" -v "$output:/credentials/root.json:ro" \
-      "$bun_image" bun /fixture/smoke.mjs login-existing /credentials/root.json >/dev/null
+      "$bun_image" bun /fixture/smoke.mjs login-existing /credentials/root.json || fail 'Restored Root authentication or private-access acceptance failed.'
   fi
 }
 
