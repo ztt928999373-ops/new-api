@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+test_case=initialization
+trap 'rc=$?; printf "HELPER_TEST_FAILED case=%s line=%s exit=%s\n" "${test_case:-unknown}" "$LINENO" "$rc" >&2' ERR
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source "$here/runner-acceptance-helpers.sh"
 source "$here/runner-acceptance-network.sh"
@@ -42,6 +44,7 @@ else
   [[ $diff_result == ERROR ]]
 fi
 
+test_case=daemon-settings-jq
 jq_cases=NOT_RUN
 if command -v jq >/dev/null 2>&1; then
   jq_cases=PASS
@@ -67,6 +70,7 @@ else
   echo 'DOCKER_DAEMON_JQ_CASES=NOT_RUN (jq unavailable)'
 fi
 
+test_case=apt-source-parsing
 line='deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable'
 parse_one_line_docker_source "$line"
 [[ $parsed_source_type == deb &&
@@ -100,6 +104,7 @@ policy='docker-ce:
         500 https://archive.ubuntu.com/ubuntu noble-updates/universe amd64 Packages'
 origins=$(candidate_origins "$policy" '5:30.0.0-1~ubuntu.24.04~noble')
 [[ $origins == '500 https://download.docker.com/linux/ubuntu noble/stable amd64 Packages' ]]
+test_case=nftables-normalization
 printf '# Generation ID: 15\ntable inet filter { chain input { counter packets 1 bytes 64 accept comment "policy" } } # handle 11\n' > "$tmp/nft.before"
 printf '# Generation ID: 99\ntable inet filter { chain input { counter packets 90 bytes 800 accept comment "policy" } } # handle 27\n' > "$tmp/nft.after"
 normalize_firewall nft "$tmp/nft.before" "$tmp/nft.before.normalized"
@@ -167,7 +172,8 @@ EOF
 cat > "$tmp/mock-bin/ip" <<'EOF'
 #!/usr/bin/env bash
 [[ ${MOCK_IP_FAIL:-0} != 1 ]] || exit 36
-printf '%s\n' "${MOCK_IP_LINK_JSON:-[{\"ifname\":\"br-a1b2c3d4e5f6\",\"linkinfo\":{\"info_kind\":\"bridge\"},\"addr_info\":[{\"local\":\"172.18.0.1\"}] }]}"
+default_json='[{"ifname":"br-a1b2c3d4e5f6","linkinfo":{"info_kind":"bridge"},"addr_info":[{"local":"172.18.0.1"}]}]'
+printf '%s\n' "${MOCK_IP_LINK_JSON:-$default_json}"
 EOF
 cat > "$tmp/mock-bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -188,7 +194,8 @@ case $1 in
     fi
     if [[ $1 == inspect ]]; then
       [[ ${MOCK_DOCKER_INSPECT_FAIL:-0} != 1 ]] || exit 42
-      printf '%s\n' "${MOCK_NETWORK_INSPECT_JSON:-[{\"Id\":\"a1b2c3d4e5f60000000000000000000000000000000000000000000000000000\",\"Name\":\"deploy-01c-mock-1\",\"Driver\":\"bridge\",\"IPAM\":{\"Config\":[{\"Subnet\":\"172.18.0.0/16\",\"Gateway\":\"172.18.0.1\"}]}}]}"
+      default_json='[{"Id":"a1b2c3d4e5f60000000000000000000000000000000000000000000000000000","Name":"deploy-01c-mock-1","Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.18.0.0/16","Gateway":"172.18.0.1"}]}}]'
+      printf '%s\n' "${MOCK_NETWORK_INSPECT_JSON:-$default_json}"
       exit 0
     fi
     [[ ${MOCK_DOCKER_RESIDUE:-0} != 1 ]] || printf 'suanjie-private-deadbeef_default\n'
@@ -203,6 +210,18 @@ esac
 EOF
 chmod +x "$tmp/mock-bin/"*
 PATH="$tmp/mock-bin:$PATH"
+mock_json_cases=NOT_RUN
+if command -v jq >/dev/null 2>&1; then
+  mock_json_cases=PASS
+  test_case=mock-json-defaults
+  command ip -j link | jq -e 'type == "array" and length == 1 and .[0].ifname == "br-a1b2c3d4e5f6"' >/dev/null
+  command docker network inspect deploy-01c-mock-1 | jq -e 'type == "array" and length == 1 and .[0].Name == "deploy-01c-mock-1"' >/dev/null
+  test_case=mock-json-custom
+  MOCK_IP_LINK_JSON='[{"ifname":"custombr0"}]' command ip -j link | jq -e '.[0].ifname == "custombr0"' >/dev/null
+  MOCK_NETWORK_INSPECT_JSON='[{"Id":"custom","Name":"custom-network"}]' command docker network inspect custom-network | jq -e '.[0].Name == "custom-network"' >/dev/null
+else
+  echo 'MOCK_JSON_CASES=NOT_RUN (jq unavailable)'
+fi
 raw="$tmp/network-tests"
 GITHUB_RUN_ID=mock
 GITHUB_RUN_ATTEMPT=1
@@ -223,6 +242,7 @@ if network_output=$(MOCK_DOCKER_DETAIL_NETWORKS=1 MOCK_DOCKER_INSPECT_FAIL=1 sna
   exit 1
 fi
 grep -q '^NETWORK_INSPECT_FAILED EXIT=42$' <<< "$network_output"
+test_case=network-json-mocks
 network_metadata_cases=NOT_RUN
 if command -v jq >/dev/null 2>&1; then
   network_metadata_cases=PASS
@@ -500,6 +520,7 @@ if MOCK_SED_FAIL=1 compare_network_state good unreadable-source >/dev/null 2>&1;
   exit 1
 fi
 
+test_case=historical-artifact-replay
 fixture="$here/testdata/r4-firewall-diffs.txt"
 [[ -r $fixture ]]
 replay_dir="$tmp/r4-replay"
@@ -578,4 +599,4 @@ grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_NFT=UNCHANGED$' "$fixture"
 grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_SYSCTLS=UNCHANGED$' "$fixture"
 grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_TEST-NETWORKS=UNCHANGED$' "$fixture"
 echo 'R4_FIREWALL_ARTIFACT_REPLAY=PASS IPv4 IPv6 nftables transient add/remove strict cleanup negative rules wrong bridge wrong subnet'
-echo "RUNNER_ACCEPTANCE_HELPERS=PASS JQ_CASES=$jq_cases"
+echo "RUNNER_ACCEPTANCE_HELPERS=PASS JQ_CASES=$jq_cases MOCK_JSON_CASES=$mock_json_cases"
