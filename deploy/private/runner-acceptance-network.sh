@@ -64,8 +64,9 @@ test_resource_inventory() {
 }
 
 snapshot_test_network_details() {
-  local destination=$1 prefix="deploy-01c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" id name inspect driver bridge subnets subnet ipv4 ipv6
+  local destination=$1 prefix="deploy-01c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" id name inspect driver bridge subnets subnet ipv4 ipv6 networks
   : > "$destination" || return 1
+  networks=$(docker_local network ls --no-trunc --format '{{.ID}} {{.Name}}') || return 1
   while IFS=' ' read -r id name; do
     [[ $name == "$prefix" || $name == "$prefix-ipv6" ]] || continue
     inspect=$(docker_local network inspect --format '{{.Id}}|{{.Name}}|{{.Driver}}|{{index .Options "com.docker.network.bridge.name"}}|{{range .IPAM.Config}}{{.Subnet}},{{end}}' "$id") || return 1
@@ -89,15 +90,25 @@ snapshot_test_network_details() {
     [[ $ipv4 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || return 1
     if [[ $name == "$prefix-ipv6" ]]; then [[ $ipv6 == fd42:1c::/64 ]]; else [[ -z $ipv6 ]]; fi || return 1
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$driver" "$bridge" "$ipv4" "$ipv6" >> "$destination" || return 1
-  done < <(docker_local network ls --no-trunc --format '{{.ID}} {{.Name}}')
+  done <<< "$networks"
 }
 
 network_transition_context() {
-  local from=$1 to=$2 destination=$3 before="$raw/network-$from/test-network-details" after="$raw/network-$to/test-network-details"
-  local added removed action id name driver bridge ipv4 ipv6
+  local from=$1 to=$2 destination=$3 raw_root=$4 before after added removed action id name driver bridge ipv4 ipv6 work_dir
+  before="$raw_root/network-$from/test-network-details"
+  after="$raw_root/network-$to/test-network-details"
   [[ -r $before && -r $after ]] || return 1
-  added=$(comm -13 <(sort "$before") <(sort "$after")) || return 1
-  removed=$(comm -23 <(sort "$before") <(sort "$after")) || return 1
+  work_dir=$(mktemp -d) || return 1
+  if ! sort "$before" > "$work_dir/before" || ! sort "$after" > "$work_dir/after"; then
+    rm -rf -- "$work_dir"
+    return 1
+  fi
+  if ! added=$(comm -13 "$work_dir/before" "$work_dir/after") ||
+     ! removed=$(comm -23 "$work_dir/before" "$work_dir/after"); then
+    rm -rf -- "$work_dir"
+    return 1
+  fi
+  rm -rf -- "$work_dir" || return 1
   if [[ -n $added && -z $removed ]]; then
     [[ $(wc -l <<< "$added") == 1 ]] || return 1
     printf 'ADD\t%s\n' "$added" > "$destination" || return 1
@@ -159,8 +170,12 @@ nft_transient_state_delta_allowed() {
   actual_remove="$raw/nft.actual-remove"
   : > "$expected_add" || return 1
   : > "$expected_remove" || return 1
-  actual_before=$(nft_state_records "$before" | sort) || return 1
-  actual_after=$(nft_state_records "$after" | sort) || return 1
+  local normalized_before="$raw/nft.$from.transient-before.normalized"
+  local normalized_after="$raw/nft.$from.transient-after.normalized"
+  normalize_firewall nft "$before" "$normalized_before" || return 1
+  normalize_firewall nft "$after" "$normalized_after" || return 1
+  actual_before=$(nft_state_records "$normalized_before" | sort) || return 1
+  actual_after=$(nft_state_records "$normalized_after" | sort) || return 1
   comm -13 <(printf '%s\n' "$actual_before" | sed '/^$/d') <(printf '%s\n' "$actual_after" | sed '/^$/d') > "$actual_add" || return 1
   comm -23 <(printf '%s\n' "$actual_before" | sed '/^$/d') <(printf '%s\n' "$actual_after" | sed '/^$/d') > "$actual_remove" || return 1
   if [[ $name == *-ipv6 ]]; then
@@ -251,7 +266,7 @@ compare_network_state() {
       if [[ $diff_result == CHANGED ]]; then
         record_sanitized_rule_diff "${from}_TO_${to}_${family}" "$raw/$family.$from-to-$to.diff" || return 1
         [[ $allow_resource_transition == 1 ]] || return 1
-        network_transition_context "$from" "$to" "$raw/$from-to-$to.network-context" || return 1
+        network_transition_context "$from" "$to" "$raw/$from-to-$to.network-context" "$raw" || return 1
         if [[ $family == nft ]]; then
           nft_transient_state_delta_allowed "$before" "$after" "$raw/$from-to-$to.network-context" "$from" || return 1
         else

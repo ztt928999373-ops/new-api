@@ -154,6 +154,16 @@ cat > "$tmp/mock-bin/sed" <<'EOF'
 [[ ${MOCK_SED_FAIL:-0} != 1 ]] || exit 33
 exec /usr/bin/sed "$@"
 EOF
+cat > "$tmp/mock-bin/sort" <<'EOF'
+#!/usr/bin/env bash
+[[ ${MOCK_SORT_FAIL:-0} != 1 ]] || exit 34
+exec /usr/bin/sort "$@"
+EOF
+cat > "$tmp/mock-bin/comm" <<'EOF'
+#!/usr/bin/env bash
+[[ ${MOCK_COMM_FAIL:-0} != 1 ]] || exit 35
+exec /usr/bin/comm "$@"
+EOF
 cat > "$tmp/mock-bin/docker" <<'EOF'
 #!/usr/bin/env bash
 case $1 in
@@ -165,6 +175,16 @@ case $1 in
     exit 0
     ;;
   network)
+    shift
+    if [[ $1 == ls && " $* " == *" --no-trunc "* ]]; then
+      [[ ${MOCK_DOCKER_NETWORK_LS_FAIL:-0} != 1 ]] || exit 41
+      [[ ${MOCK_DOCKER_DETAIL_NETWORKS:-0} != 1 ]] || printf '%s\n' 'a1b2c3d4e5f60000000000000000000000000000000000000000000000000000 deploy-01c-mock-1'
+      exit 0
+    fi
+    if [[ $1 == inspect ]]; then
+      printf '%s\n' 'a1b2c3d4e5f60000000000000000000000000000000000000000000000000000|deploy-01c-mock-1|bridge|br-a1b2c3d4e5f6|172.18.0.0/16,'
+      exit 0
+    fi
     [[ ${MOCK_DOCKER_RESIDUE:-0} != 1 ]] || printf 'suanjie-private-deadbeef_default\n'
     exit 0
     ;;
@@ -187,6 +207,13 @@ record_sanitized_rule_diff() { record "SANITIZED_DIFF=$1"; sanitize_rule_diff "$
 snapshot_output=$(snapshot_network_state good)
 grep -q '^NETWORK_TEST_RESOURCES_AT_good=NONE$' <<< "$snapshot_output"
 grep -q '^NETWORK_STATE_SNAPSHOT=good$' <<< "$snapshot_output"
+if network_output=$(MOCK_DOCKER_NETWORK_LS_FAIL=1 snapshot_test_network_details "$tmp/network-details-failed" 2>&1); then
+  echo 'Docker network list failure was accepted as an empty network inventory' >&2
+  exit 1
+fi
+[[ ! -s $tmp/network-details-failed ]]
+MOCK_DOCKER_DETAIL_NETWORKS=1 snapshot_test_network_details "$tmp/network-details"
+grep -q $'^a1b2c3d4e5f60000000000000000000000000000000000000000000000000000\tdeploy-01c-mock-1\tbridge\tbr-a1b2c3d4e5f6\t172.18.0.0/16\t$' "$tmp/network-details"
 for inventory in 'deploy-01c-run-1' 'suanjie-private-project' 'suanjie-smoke-run' 'anonymous-volume com.docker.compose.project=suanjie-private-project'; do
   printf '%s\n' "$inventory" > "$tmp/resource-inventory"
   [[ $(test_resource_inventory "$tmp/resource-inventory") == PRESENT ]]
@@ -240,39 +267,39 @@ write_structured_nft_fixture() {
   {
     printf 'table ip nat {\n chain POSTROUTING {\n  type nat hook postrouting priority srcnat; policy accept;\n'
     if [[ $include_network == v4 ]]; then
-      printf '  ip saddr %s oifname != "%s" counter packets COUNTER bytes COUNTER masquerade\n' "$ipv4" "$bridge"
+      printf '  ip saddr %s oifname != "%s" counter packets 7 bytes 512 masquerade\n' "$ipv4" "$bridge"
     fi
     printf ' }\n}\ntable ip filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy accept;\n }\n chain DOCKER-FORWARD {\n'
     if [[ $include_network == v4 ]]; then
-      printf '  iifname "%s" counter packets COUNTER bytes COUNTER accept\n' "$bridge"
+      printf '  iifname "%s" counter packets 11 bytes 1024 accept\n' "$bridge"
     elif [[ $include_network == ipv6 ]]; then
-      printf '  iifname "%s" oifname "%s" counter packets COUNTER bytes COUNTER accept\n' "$bridge" "$bridge"
+      printf '  iifname "%s" oifname "%s" counter packets 13 bytes 2048 accept\n' "$bridge" "$bridge"
     fi
     printf ' }\n chain DOCKER {\n'
     if [[ $include_network == v4 ]]; then
-      printf '  iifname != "%s" oifname "%s" counter packets COUNTER bytes COUNTER drop\n' "$bridge" "$bridge"
+      printf '  iifname != "%s" oifname "%s" counter packets 17 bytes 2560 drop\n' "$bridge" "$bridge"
     fi
     printf ' }\n chain DOCKER-BRIDGE {\n'
     if [[ $include_network == v4 ]]; then
-      printf '  oifname "%s" counter packets COUNTER bytes COUNTER jump DOCKER\n' "$bridge"
+      printf '  oifname "%s" counter packets 19 bytes 3072 jump DOCKER\n' "$bridge"
     fi
     printf ' }\n chain DOCKER-CT {\n'
     if [[ $include_network == v4 ]]; then
-      printf '  oifname "%s" ct state related,established counter packets COUNTER bytes COUNTER accept\n' "$bridge"
+      printf '  oifname "%s" ct state related,established counter packets 23 bytes 4096 accept\n' "$bridge"
     fi
     printf ' }\n chain DOCKER-INTERNAL {\n'
     if [[ $include_network == ipv6 ]]; then
-      printf '  ip saddr != %s oifname "%s" counter packets COUNTER bytes COUNTER drop\n' "$ipv4" "$bridge"
-      printf '  ip daddr != %s iifname "%s" counter packets COUNTER bytes COUNTER drop\n' "$ipv4" "$bridge"
+      printf '  ip saddr != %s oifname "%s" counter packets 29 bytes 5120 drop\n' "$ipv4" "$bridge"
+      printf '  ip daddr != %s iifname "%s" counter packets 31 bytes 6144 drop\n' "$ipv4" "$bridge"
     fi
     printf ' }\n}\ntable ip6 nat {\n chain DOCKER {\n'
     if [[ $include_network == ipv6 ]]; then
-      printf '  iifname "%s" oifname "%s" counter packets COUNTER bytes COUNTER accept\n' "$bridge" "$bridge"
+      printf '  iifname "%s" oifname "%s" counter packets 37 bytes 7168 accept\n' "$bridge" "$bridge"
     fi
     printf ' }\n}\ntable ip6 filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy %s;\n }\n chain DOCKER-INTERNAL {\n' "$policy"
     if [[ $include_network == ipv6 ]]; then
-      printf '  ip6 saddr != %s iifname != "%s" oifname "%s" counter packets COUNTER bytes COUNTER drop\n' "$ipv6" "$bridge" "$bridge"
-      printf '  ip6 daddr != %s iifname "%s" oifname != "%s" counter packets COUNTER bytes COUNTER drop\n' "$ipv6" "$bridge" "$bridge"
+      printf '  ip6 saddr != %s iifname != "%s" oifname "%s" counter packets 41 bytes 8192 drop\n' "$ipv6" "$bridge" "$bridge"
+      printf '  ip6 daddr != %s iifname "%s" oifname != "%s" counter packets 43 bytes 9216 drop\n' "$ipv6" "$bridge" "$bridge"
     fi
     printf ' }\n}\n'
     if [[ $include_raw == 1 ]]; then
@@ -307,6 +334,28 @@ sed -i 's/net.ipv6.conf.all.forwarding=0/net.ipv6.conf.all.forwarding=1/; s/net.
 printf 'deploy-01c-mock-1\n' > "$raw/network-ipv6-network-created/test-networks"
 printf '1145bfd54216%052d\tdeploy-01c-mock-1-ipv6\tbridge\tbr-1145bfd54216\t172.18.0.0/16\tfd42:1c::/64\n' 0 > "$raw/network-ipv6-network-created/test-network-details"
 write_structured_nft_fixture "$raw/network-ipv6-network-created/nft" drop ipv6 br-1145bfd54216 172.18.0.0/16 fd42:1c::/64
+network_transition_context before-ipv6-network ipv6-network-created "$tmp/direct-context" "$raw"
+grep -q '^ADD' "$tmp/direct-context"
+if MOCK_SORT_FAIL=1 network_transition_context before-ipv6-network ipv6-network-created "$tmp/sort-failed-context" "$raw"; then
+  echo 'network context accepted a sort execution error' >&2
+  exit 1
+fi
+if MOCK_COMM_FAIL=1 network_transition_context before-ipv6-network ipv6-network-created "$tmp/comm-failed-context" "$raw"; then
+  echo 'network context accepted a comm execution error' >&2
+  exit 1
+fi
+sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter packets 987 bytes 654321/g' "$raw/network-ipv6-network-created/nft" > "$tmp/counter-changed.nft"
+nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/counter-changed.nft" "$tmp/direct-context" before-ipv6-network
+sed 's/br-1145bfd54216/br-000000000000/g' "$tmp/counter-changed.nft" > "$tmp/wrong-interface.nft"
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-interface.nft" "$tmp/direct-context" before-ipv6-network; then
+  echo 'structured nftables comparison accepted an unexpected bridge interface' >&2
+  exit 1
+fi
+sed 's/172.18.0.0\/16/172.19.0.0\/16/g' "$tmp/counter-changed.nft" > "$tmp/wrong-subnet.nft"
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-subnet.nft" "$tmp/direct-context" before-ipv6-network; then
+  echo 'structured nftables comparison accepted an unexpected subnet' >&2
+  exit 1
+fi
 cp "$raw/network-pre-business/nft" "$raw/network-after-cleanup/nft"
 printf '%s\n' '[COUNTERS] -A DOCKER-FORWARD -i br-1145bfd54216 -o br-1145bfd54216 -j ACCEPT' >> "$raw/network-ipv6-network-created/iptables-v4"
 printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -s 172.18.0.0/16 -o br-1145bfd54216 -j DROP' >> "$raw/network-ipv6-network-created/iptables-v4"
