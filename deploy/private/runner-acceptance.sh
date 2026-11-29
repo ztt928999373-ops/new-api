@@ -130,7 +130,7 @@ cleanup() {
       snapshot_network_state after-cleanup || cleanup_rc=1
       review_docker_global_initialization postinstall pre-business || cleanup_rc=1
       compare_network_state postinstall first-network-init 1 || cleanup_rc=1
-      compare_network_state first-network-init pre-business 1 || cleanup_rc=1
+      compare_network_state first-network-init before-ipv6-network 1 || cleanup_rc=1
       compare_network_state before-ipv6-network ipv6-network-created 1 || cleanup_rc=1
       compare_network_state ipv6-network-created pre-business 1 || cleanup_rc=1
       if compare_network_state pre-business after-cleanup && verify_business_resources_clean; then

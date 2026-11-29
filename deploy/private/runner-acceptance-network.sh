@@ -63,6 +63,146 @@ test_resource_inventory() {
   printf 'NONE\n'
 }
 
+snapshot_test_network_details() {
+  local destination=$1 prefix="deploy-01c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" id name inspect driver bridge subnets subnet ipv4 ipv6
+  : > "$destination" || return 1
+  while IFS=' ' read -r id name; do
+    [[ $name == "$prefix" || $name == "$prefix-ipv6" ]] || continue
+    inspect=$(docker_local network inspect --format '{{.Id}}|{{.Name}}|{{.Driver}}|{{index .Options "com.docker.network.bridge.name"}}|{{range .IPAM.Config}}{{.Subnet}},{{end}}' "$id") || return 1
+    IFS='|' read -r id name driver bridge subnets <<< "$inspect"
+    [[ $id =~ ^[0-9a-f]{64}$ && ( $name == "$prefix" || $name == "$prefix-ipv6" ) && $driver == bridge ]] || return 1
+    [[ -n $bridge ]] || bridge="br-${id:0:12}"
+    [[ $bridge == "br-${id:0:12}" ]] || return 1
+    ipv4=
+    ipv6=
+    IFS=',' read -ra subnet_list <<< "$subnets"
+    for subnet in "${subnet_list[@]}"; do
+      [[ -n $subnet ]] || continue
+      if [[ $subnet == *:* ]]; then
+        [[ -z $ipv6 ]] || return 1
+        ipv6=$subnet
+      else
+        [[ -z $ipv4 ]] || return 1
+        ipv4=$subnet
+      fi
+    done
+    [[ $ipv4 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || return 1
+    if [[ $name == "$prefix-ipv6" ]]; then [[ $ipv6 == fd42:1c::/64 ]]; else [[ -z $ipv6 ]]; fi || return 1
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$driver" "$bridge" "$ipv4" "$ipv6" >> "$destination" || return 1
+  done < <(docker_local network ls --no-trunc --format '{{.ID}} {{.Name}}')
+}
+
+network_transition_context() {
+  local from=$1 to=$2 destination=$3 before="$raw/network-$from/test-network-details" after="$raw/network-$to/test-network-details"
+  local added removed action id name driver bridge ipv4 ipv6
+  [[ -r $before && -r $after ]] || return 1
+  added=$(comm -13 <(sort "$before") <(sort "$after")) || return 1
+  removed=$(comm -23 <(sort "$before") <(sort "$after")) || return 1
+  if [[ -n $added && -z $removed ]]; then
+    [[ $(wc -l <<< "$added") == 1 ]] || return 1
+    printf 'ADD\t%s\n' "$added" > "$destination" || return 1
+  elif [[ -n $removed && -z $added ]]; then
+    [[ $(wc -l <<< "$removed") == 1 ]] || return 1
+    printf 'REMOVE\t%s\n' "$removed" > "$destination" || return 1
+  else
+    return 1
+  fi
+  IFS=$'\t' read -r action id name driver bridge ipv4 ipv6 < "$destination"
+  [[ $id =~ ^[0-9a-f]{64}$ && $bridge == "br-${id:0:12}" &&
+     ( $name == "deploy-01c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ||
+       $name == "deploy-01c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-ipv6" ) &&
+     $driver == bridge && $ipv4 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || return 1
+  if [[ $name == *-ipv6 ]]; then [[ $ipv6 == fd42:1c::/64 ]]; else [[ -z $ipv6 ]]; fi
+}
+
+nft_state_records() {
+  awk '
+    function trim(value) { sub(/^[[:space:]]+/, "", value); sub(/[[:space:]]+$/, "", value); gsub(/[[:space:]]+/, " ", value); return value }
+    {
+      line = trim($0)
+      if (line == "" || line ~ /^#/) next
+      if (line ~ /^table[[:space:]]/) {
+        split(line, fields, /[[:space:]]+/)
+        family = fields[2]; table = fields[3]; chain = ""
+        print "TABLE|" family "|" table
+        next
+      }
+      if (line ~ /^chain[[:space:]]/) {
+        split(line, fields, /[[:space:]]+/)
+        chain = fields[2]
+        print "CHAIN|" family "|" table "|" chain
+        next
+      }
+      if (line == "}") { chain = ""; next }
+      if (chain == "") next
+      if (line ~ /^type[[:space:]]/) {
+        if (line ~ / hook / && line ~ / policy /) {
+          gsub(/;/, "", line)
+          split(line, fields, /[[:space:]]+/)
+          print "POLICY|" family "|" table "|" chain "|" fields[2] "|" fields[4] "|" fields[6] "|" fields[8]
+        }
+        next
+      }
+      print "RULE|" family "|" table "|" chain "|" line
+    }
+  ' "$1"
+}
+
+nft_transient_state_delta_allowed() {
+  local before=$1 after=$2 context=$3 from=$4 action id name driver bridge ipv4 ipv6 record
+  local expected_add expected_remove actual_add actual_remove
+  [[ -r $before && -r $after && -r $context ]] || return 1
+  IFS=$'\t' read -r action id name driver bridge ipv4 ipv6 < "$context" || return 1
+  expected_add="$raw/nft.expected-add"
+  expected_remove="$raw/nft.expected-remove"
+  actual_add="$raw/nft.actual-add"
+  actual_remove="$raw/nft.actual-remove"
+  : > "$expected_add" || return 1
+  : > "$expected_remove" || return 1
+  actual_before=$(nft_state_records "$before" | sort) || return 1
+  actual_after=$(nft_state_records "$after" | sort) || return 1
+  comm -13 <(printf '%s\n' "$actual_before" | sed '/^$/d') <(printf '%s\n' "$actual_after" | sed '/^$/d') > "$actual_add" || return 1
+  comm -23 <(printf '%s\n' "$actual_before" | sed '/^$/d') <(printf '%s\n' "$actual_after" | sed '/^$/d') > "$actual_remove" || return 1
+  if [[ $name == *-ipv6 ]]; then
+    if [[ $action == ADD ]]; then
+      printf '%s\n' \
+        "RULE|ip|filter|DOCKER-FORWARD|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
+        "RULE|ip|filter|DOCKER-INTERNAL|ip saddr != $ipv4 oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
+        "RULE|ip|filter|DOCKER-INTERNAL|ip daddr != $ipv4 iifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
+        "RULE|ip6|nat|DOCKER|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
+        "RULE|ip6|filter|DOCKER-INTERNAL|ip6 saddr != $ipv6 iifname != \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
+        "RULE|ip6|filter|DOCKER-INTERNAL|ip6 daddr != $ipv6 iifname \"$bridge\" oifname != \"$bridge\" counter packets COUNTER bytes COUNTER drop" >> "$expected_add" || return 1
+      printf '%s\n' 'POLICY|ip6|filter|FORWARD|filter|forward|filter|drop' >> "$expected_add" || return 1
+      printf '%s\n' 'POLICY|ip6|filter|FORWARD|filter|forward|filter|accept' >> "$expected_remove" || return 1
+    else
+      printf '%s\n' \
+        "RULE|ip|filter|DOCKER-FORWARD|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
+        "RULE|ip|filter|DOCKER-INTERNAL|ip saddr != $ipv4 oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
+        "RULE|ip|filter|DOCKER-INTERNAL|ip daddr != $ipv4 iifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
+        "RULE|ip6|nat|DOCKER|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
+        "RULE|ip6|filter|DOCKER-INTERNAL|ip6 saddr != $ipv6 iifname != \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
+        "RULE|ip6|filter|DOCKER-INTERNAL|ip6 daddr != $ipv6 iifname \"$bridge\" oifname != \"$bridge\" counter packets COUNTER bytes COUNTER drop" >> "$expected_remove" || return 1
+    fi
+  else
+    local sign=add
+    [[ $action == ADD ]] || sign=remove
+    printf '%s\n' \
+      "RULE|ip|nat|POSTROUTING|ip saddr $ipv4 oifname != \"$bridge\" counter packets COUNTER bytes COUNTER masquerade" \
+      "RULE|ip|filter|DOCKER-FORWARD|iifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
+      "RULE|ip|filter|DOCKER|iifname != \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
+      "RULE|ip|filter|DOCKER-BRIDGE|oifname \"$bridge\" counter packets COUNTER bytes COUNTER jump DOCKER" \
+      "RULE|ip|filter|DOCKER-CT|oifname \"$bridge\" ct state related,established counter packets COUNTER bytes COUNTER accept" > "$raw/nft.expected-network-rules" || return 1
+    if [[ $sign == add ]]; then cat "$raw/nft.expected-network-rules" >> "$expected_add" || return 1
+    else cat "$raw/nft.expected-network-rules" >> "$expected_remove" || return 1; fi
+    if [[ $action == ADD && $from == postinstall ]]; then
+      printf '%s\n' 'TABLE|ip|raw' 'CHAIN|ip|raw|PREROUTING' 'POLICY|ip|raw|PREROUTING|filter|prerouting|raw|accept' >> "$expected_add" || return 1
+    fi
+  fi
+  sort -o "$expected_add" "$expected_add" || return 1
+  sort -o "$expected_remove" "$expected_remove" || return 1
+  cmp -s "$expected_add" "$actual_add" && cmp -s "$expected_remove" "$actual_remove"
+}
+
 snapshot_network_state() {
   local phase=$1
   local destination="$raw/network-$phase"
@@ -77,6 +217,7 @@ snapshot_network_state() {
   snapshot_listeners "$destination/listeners" || return 1
   docker_local ps -a --format '{{.Names}} {{.Labels}}' | sort > "$destination/test-containers" || return 1
   docker_local network ls --format '{{.Name}} {{.Labels}}' | sort > "$destination/test-networks" || return 1
+  snapshot_test_network_details "$destination/test-network-details" || return 1
   docker_local volume ls --format '{{.Name}} {{.Labels}}' | sort > "$destination/test-volumes" || return 1
 
   inventory_state=$(test_resource_inventory "$destination/test-containers" "$destination/test-networks" "$destination/test-volumes") || {
@@ -90,7 +231,7 @@ snapshot_network_state() {
 
 compare_network_state() {
   local from=$1 to=$2 allow_resource_transition=${3:-0} phase family snapshot before after scope key old_value new_value changes
-  local required=(iptables-v4 iptables-v6 nft sysctls services listeners test-containers test-networks test-volumes .complete)
+  local required=(iptables-v4 iptables-v6 nft sysctls services listeners test-containers test-networks test-network-details test-volumes .complete)
 
   for phase in "$from" "$to"; do
     before="$raw/network-$phase"
@@ -110,7 +251,12 @@ compare_network_state() {
       if [[ $diff_result == CHANGED ]]; then
         record_sanitized_rule_diff "${from}_TO_${to}_${family}" "$raw/$family.$from-to-$to.diff" || return 1
         [[ $allow_resource_transition == 1 ]] || return 1
-        docker_transient_firewall_diff_allowed "$family" "$raw/$family.$from-to-$to.diff" || return 1
+        network_transition_context "$from" "$to" "$raw/$from-to-$to.network-context" || return 1
+        if [[ $family == nft ]]; then
+          nft_transient_state_delta_allowed "$before" "$after" "$raw/$from-to-$to.network-context" "$from" || return 1
+        else
+          docker_transient_firewall_diff_allowed "$family" "$raw/$family.$from-to-$to.diff" "$raw/$from-to-$to.network-context" || return 1
+        fi
         if [[ $family == nft ]]; then
           nft_forward_policy_transition_valid "$before" "$after" 0 || return 1
         fi
@@ -177,13 +323,20 @@ docker_test_resource_diff_allowed() {
 }
 
 docker_initialization_line_allowed() {
-  local family=$1 line=$2
-  case "$family:$line" in
-    iptables-v4:+\*raw|iptables-v4:+:PREROUTING\ ACCEPT\ \[COUNTERS\]|iptables-v4:+:OUTPUT\ ACCEPT\ \[COUNTERS\]|iptables-v4:+COMMIT) return 0 ;;
-    iptables-v6:-:FORWARD\ ACCEPT\ \[COUNTERS\]|iptables-v6:+:FORWARD\ DROP\ \[COUNTERS\]) return 0 ;;
-    iptables-v4:+:DOCKER\ -\ \[COUNTERS\]|iptables-v4:+:DOCKER-BRIDGE\ -\ \[COUNTERS\]|iptables-v4:+:DOCKER-CT\ -\ \[COUNTERS\]|iptables-v4:+:DOCKER-FORWARD\ -\ \[COUNTERS\]|iptables-v4:+:DOCKER-INTERNAL\ -\ \[COUNTERS\]|iptables-v4:+:DOCKER-USER\ -\ \[COUNTERS\]) return 0 ;;
-    iptables-v6:+:DOCKER\ -\ \[COUNTERS\]|iptables-v6:+:DOCKER-BRIDGE\ -\ \[COUNTERS\]|iptables-v6:+:DOCKER-CT\ -\ \[COUNTERS\]|iptables-v6:+:DOCKER-FORWARD\ -\ \[COUNTERS\]|iptables-v6:+:DOCKER-INTERNAL\ -\ \[COUNTERS\]|iptables-v6:+:DOCKER-USER\ -\ \[COUNTERS\]) return 0 ;;
-    nft:-*[[:space:]]type\ filter\ hook\ forward\ priority\ filter\;\ policy\ accept\;|nft:+*[[:space:]]type\ filter\ hook\ forward\ priority\ filter\;\ policy\ drop\;|nft:+*'table ip raw {'|nft:+[[:space:]]chain\ PREROUTING\ \{|nft:+[[:space:]][[:space:]]type\ filter\ hook\ prerouting\ priority\ raw\;\ policy\ accept\;|nft:+\ \}|nft:+\}) return 0 ;;
+  local family=$1 line=$2 sign=${2:0:1} body=${2:1}
+  body=${body#"${body%%[![:space:]]*}"}
+  body=$(sed -E 's/[[:space:]]+/ /g' <<< "$body")
+  case $family in
+    iptables-v4)
+      [[ $line == '+*raw' || $line == '+:PREROUTING ACCEPT [COUNTERS]' ||
+         $line == '+:OUTPUT ACCEPT [COUNTERS]' || $line == '+COMMIT' ]] ;;
+    iptables-v6)
+      [[ $line == '-:FORWARD ACCEPT [COUNTERS]' || $line == '+:FORWARD DROP [COUNTERS]' ]] ;;
+    nft)
+      case "$sign $body" in
+        '- type filter hook forward priority filter; policy accept;'|'+ type filter hook forward priority filter; policy drop;'|'+ table ip raw {'|'+ chain PREROUTING {'|'+ type filter hook prerouting priority raw; policy accept;'|'+ }') return 0 ;;
+      esac
+      return 1 ;;
     *) return 1 ;;
   esac
 }
@@ -200,35 +353,85 @@ docker_initialization_sysctls_allowed() {
 }
 
 docker_transient_firewall_diff_allowed() {
-  local family=$1 file=$2 line rule
+  local family=$1 file=$2 context=$3 line rule action id name driver bridge ipv4 ipv6 expected
+  local nft_raw=0 nft_prerouting=0 nft_prerouting_policy=0 nft_closures=0 sign body
+  IFS=$'\t' read -r action id name driver bridge ipv4 ipv6 < "$context" || return 1
   while IFS= read -r line; do
     [[ $line == '--- '* || $line == '+++ '* || $line == '@@ '* ]] && continue
     [[ $line == -* || $line == +* ]] || continue
+    if [[ $family == nft && ${line:0:1} == + ]]; then
+      sign=${line:0:1}
+      body=${line:1}
+      body=${body#"${body%%[![:space:]]*}"}
+      body=$(sed -E 's/[[:space:]]+/ /g' <<< "$body")
+      case $body in
+        'table ip raw {') ((nft_raw+=1)) ;;
+        'chain PREROUTING {') ((nft_prerouting+=1)) ;;
+        'type filter hook prerouting priority raw; policy accept;') ((nft_prerouting_policy+=1)) ;;
+        '}') ((nft_closures+=1)) ;;
+      esac
+    fi
     if docker_initialization_line_allowed "$family" "$line"; then continue; fi
     rule=${line:1}
     rule=${rule#"${rule%%[![:space:]]*}"}
     case $family in
       iptables-v4)
-        [[ $rule =~ ^\[COUNTERS\][[:space:]]-A[[:space:]]DOCKER-(FORWARD|INTERNAL|BRIDGE|CT)[[:space:]].*br-[0-9a-f]{12} ]] ||
-          [[ $rule =~ ^\[COUNTERS\][[:space:]]-A[[:space:]]POSTROUTING[[:space:]].*br-[0-9a-f]{12}[[:space:]].*-j[[:space:]]MASQUERADE$ ]] || return 1 ;;
+        [[ $rule == "[COUNTERS] -A DOCKER ! -i $bridge -o $bridge -j DROP" ||
+           $rule == "[COUNTERS] -A DOCKER-BRIDGE -o $bridge -j DOCKER" ||
+           $rule == "[COUNTERS] -A DOCKER-CT -o $bridge -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" ||
+           $rule == "[COUNTERS] -A DOCKER-FORWARD -i $bridge -j ACCEPT" ||
+           $rule == "[COUNTERS] -A DOCKER-FORWARD -i $bridge -o $bridge -j ACCEPT" ||
+           $rule == "[COUNTERS] -A DOCKER-INTERNAL ! -s $ipv4 -o $bridge -j DROP" ||
+           $rule == "[COUNTERS] -A DOCKER-INTERNAL ! -d $ipv4 -i $bridge -j DROP" ||
+           ( -n $ipv6 && $rule == "[COUNTERS] -A DOCKER-INTERNAL ! -s $ipv6 ! -i $bridge -o $bridge -j DROP" ) ||
+           ( -n $ipv6 && $rule == "[COUNTERS] -A DOCKER-INTERNAL ! -d $ipv6 -i $bridge ! -o $bridge -j DROP" ) ||
+           $rule == "[COUNTERS] -A POSTROUTING -s $ipv4 ! -o $bridge -j MASQUERADE" ]] || return 1 ;;
       iptables-v6)
-        [[ $rule =~ ^\[COUNTERS\][[:space:]]-A[[:space:]]DOCKER-(FORWARD|INTERNAL|BRIDGE|CT)[[:space:]].*br-[0-9a-f]{12} ]] || return 1 ;;
+        [[ $rule == "[COUNTERS] -A DOCKER-FORWARD -i $bridge -o $bridge -j ACCEPT" ||
+           ( -n $ipv6 && $rule == "[COUNTERS] -A DOCKER-INTERNAL ! -s $ipv6 ! -i $bridge -o $bridge -j DROP" ) ||
+           ( -n $ipv6 && $rule == "[COUNTERS] -A DOCKER-INTERNAL ! -d $ipv6 -i $bridge ! -o $bridge -j DROP" ) ]] || return 1 ;;
       nft)
-        [[ $rule =~ ^iifname[[:space:]]\"br-[0-9a-f]{12}\"[[:space:]]oifname[[:space:]]\"br-[0-9a-f]{12}\"[[:space:]]counter[[:space:]]packets[[:space:]]COUNTER[[:space:]]bytes[[:space:]]COUNTER[[:space:]]accept$ ]] ||
-          [[ $rule =~ ^ip[[:space:]]saddr[[:space:]]\![=][[:space:]][0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]+[[:space:]]oifname[[:space:]]\"br-[0-9a-f]{12}\"[[:space:]]counter[[:space:]]packets[[:space:]]COUNTER[[:space:]]bytes[[:space:]]COUNTER[[:space:]]drop$ ]] ||
-          [[ $rule =~ ^ip[[:space:]]daddr[[:space:]]\![=][[:space:]][0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]+[[:space:]]iifname[[:space:]]\"br-[0-9a-f]{12}\"[[:space:]]counter[[:space:]]packets[[:space:]]COUNTER[[:space:]]bytes[[:space:]]COUNTER[[:space:]]drop$ ]] ||
-          [[ $rule =~ ^ip6[[:space:]]saddr[[:space:]]\![=][[:space:]][0-9a-fA-F:]+/[0-9]+[[:space:]]iifname[[:space:]]\![=][[:space:]]\"br-[0-9a-f]{12}\"[[:space:]]oifname[[:space:]]\"br-[0-9a-f]{12}\"[[:space:]]counter[[:space:]]packets[[:space:]]COUNTER[[:space:]]bytes[[:space:]]COUNTER[[:space:]]drop$ ]] ||
-          [[ $rule =~ ^ip6[[:space:]]daddr[[:space:]]\![=][[:space:]][0-9a-fA-F:]+/[0-9]+[[:space:]]iifname[[:space:]]\"br-[0-9a-f]{12}\"[[:space:]]oifname[[:space:]]\![=][[:space:]]\"br-[0-9a-f]{12}\"[[:space:]]counter[[:space:]]packets[[:space:]]COUNTER[[:space:]]bytes[[:space:]]COUNTER[[:space:]]drop$ ]] || return 1 ;;
+        rule=$(sed -E 's/^[[:space:]]+//; s/[[:space:]]+/ /g' <<< "$rule")
+        expected="ip saddr $ipv4 oifname != \"$bridge\" counter packets COUNTER bytes COUNTER masquerade"
+        [[ $rule == "$expected" ||
+           $rule == "iifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" ||
+           $rule == "iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" ||
+           $rule == "iifname != \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" ||
+           $rule == "oifname \"$bridge\" counter packets COUNTER bytes COUNTER jump DOCKER" ||
+           $rule == "oifname \"$bridge\" ct state related,established counter packets COUNTER bytes COUNTER accept" ||
+           $rule == "ip saddr != $ipv4 oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" ||
+           $rule == "ip daddr != $ipv4 iifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" ||
+           ( -n $ipv6 && $rule == "ip6 saddr != $ipv6 iifname != \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" ) ||
+           ( -n $ipv6 && $rule == "ip6 daddr != $ipv6 iifname \"$bridge\" oifname != \"$bridge\" counter packets COUNTER bytes COUNTER drop" ) ]] || return 1 ;;
       *) return 1 ;;
     esac
   done < "$file"
+  if [[ $family == nft ]] && (( nft_raw + nft_prerouting + nft_prerouting_policy + nft_closures > 0 )); then
+    (( nft_raw == 1 && nft_prerouting == 1 && nft_prerouting_policy == 1 && nft_closures == 2 )) || return 1
+  fi
 }
 
 docker_initialization_diff_allowed() {
-  local family=$1 file=$2 line raw=0 prerouting=0 output=0 commit=0 forward_old=0 forward_new=0 nft_drop_old=0 nft_drop_new=0 nft_raw=0 nft_prerouting=0 nft_prerouting_policy=0 nft_chain_end=0 nft_table_end=0
+  local family=$1 file=$2 line sign body raw=0 prerouting=0 output=0 commit=0 forward_old=0 forward_new=0 nft_drop_old=0 nft_drop_new=0 nft_raw=0 nft_prerouting=0 nft_prerouting_policy=0 nft_closures=0
   while IFS= read -r line; do
     [[ $line == '--- '* || $line == '+++ '* || $line == '@@ '* ]] && continue
     [[ $line == -* || $line == +* ]] || continue
+    if [[ $family == nft ]]; then
+      sign=${line:0:1}
+      body=${line:1}
+      body=${body#"${body%%[![:space:]]*}"}
+      body=$(sed -E 's/[[:space:]]+/ /g' <<< "$body")
+      case "$sign $body" in
+        '- type filter hook forward priority filter; policy accept;') ((nft_drop_old+=1)) ;;
+        '+ type filter hook forward priority filter; policy drop;') ((nft_drop_new+=1)) ;;
+        '+ table ip raw {') ((nft_raw+=1)) ;;
+        '+ chain PREROUTING {') ((nft_prerouting+=1)) ;;
+        '+ type filter hook prerouting priority raw; policy accept;') ((nft_prerouting_policy+=1)) ;;
+        '+ }') ((nft_closures+=1)) ;;
+        *) return 1 ;;
+      esac
+      continue
+    fi
     case "$family:$line" in
       iptables-v4:+\*raw) ((raw+=1)) ;;
       iptables-v4:+:PREROUTING\ ACCEPT\ \[COUNTERS\]) ((prerouting+=1)) ;;
@@ -236,20 +439,13 @@ docker_initialization_diff_allowed() {
       iptables-v4:+COMMIT) ((commit+=1)) ;;
       iptables-v6:-:FORWARD\ ACCEPT\ \[COUNTERS\]) ((forward_old+=1)) ;;
       iptables-v6:+:FORWARD\ DROP\ \[COUNTERS\]) ((forward_new+=1)) ;;
-      nft:-*[[:space:]]type\ filter\ hook\ forward\ priority\ filter\;\ policy\ accept\; ) ((nft_drop_old+=1)) ;;
-      nft:+*[[:space:]]type\ filter\ hook\ forward\ priority\ filter\;\ policy\ drop\; ) ((nft_drop_new+=1)) ;;
-      nft:+*'table ip raw {' ) ((nft_raw+=1)) ;;
-      nft:+[[:space:]]chain\ PREROUTING\ \{ ) ((nft_prerouting+=1)) ;;
-      nft:+[[:space:]][[:space:]]type\ filter\ hook\ prerouting\ priority\ raw\;\ policy\ accept\; ) ((nft_prerouting_policy+=1)) ;;
-      nft:+\ \}) ((nft_chain_end+=1)) ;;
-      nft:+\}) ((nft_table_end+=1)) ;;
       *) return 1 ;;
     esac
   done < "$file"
   case $family in
     iptables-v4) (( raw == 1 && prerouting == 1 && output == 1 && commit == 1 )) ;;
     iptables-v6) (( forward_old == 1 && forward_new == 1 )) ;;
-    nft) (( nft_drop_old == 1 && nft_drop_new == 1 && nft_raw == 1 && nft_prerouting == 1 && nft_prerouting_policy == 1 && nft_chain_end == 1 && nft_table_end == 1 )) ;;
+    nft) (( nft_drop_old == 1 && nft_drop_new == 1 && nft_raw == 1 && nft_prerouting == 1 && nft_prerouting_policy == 1 && nft_closures == 2 )) ;;
   esac
 }
 
@@ -283,7 +479,7 @@ nft_forward_policy_transition_valid() {
 
 review_docker_global_initialization() {
   local from=$1 to=$2 family before after changes
-  local required=(iptables-v4 iptables-v6 nft sysctls services listeners test-containers test-networks test-volumes .complete)
+  local required=(iptables-v4 iptables-v6 nft sysctls services listeners test-containers test-networks test-network-details test-volumes .complete)
   local phase snapshot
   for phase in "$from" "$to"; do
     for snapshot in "${required[@]}"; do [[ -r $raw/network-$phase/$snapshot ]] || return 1; done

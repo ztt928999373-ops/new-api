@@ -126,7 +126,7 @@ exec "$@"
 EOF
 cat > "$tmp/mock-bin/iptables-save" <<'EOF'
 #!/usr/bin/env bash
-printf '*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n'
+printf '*filter\n:INPUT ACCEPT [0:0]\n:DOCKER-FORWARD - [0:0]\nCOMMIT\n'
 EOF
 cat > "$tmp/mock-bin/ip6tables-save" <<'EOF'
 #!/usr/bin/env bash
@@ -207,6 +207,7 @@ cp -a "$raw/network-good" "$raw/network-transient"
 printf 'transient\n' > "$raw/network-transient/.complete"
 printf '*filter\n:INPUT ACCEPT [0:0]\n:DOCKER-FORWARD - [0:0]\n[0:0] -A DOCKER-FORWARD -i br-a1b2c3d4e5f6 -o br-a1b2c3d4e5f6 -j ACCEPT\nCOMMIT\n' > "$raw/network-transient/iptables-v4"
 printf 'deploy-01c-mock-1\n' > "$raw/network-transient/test-networks"
+printf 'a1b2c3d4e5f6%052d\tdeploy-01c-mock-1\tbridge\tbr-a1b2c3d4e5f6\t172.18.0.0/16\t\n' 0 > "$raw/network-transient/test-network-details"
 compare_network_state good transient 1 >/dev/null
 printf 'unrelated-network\n' > "$raw/network-transient/test-networks"
 if compare_network_state good transient 1 >/dev/null 2>&1; then echo 'unrelated transient resource was accepted' >&2; exit 1; fi
@@ -230,36 +231,121 @@ make_network_fixture() {
   printf 'tcp LISTEN 127.0.0.1:22\n' > "$path/listeners"
   : > "$path/test-containers"
   : > "$path/test-networks"
+  : > "$path/test-network-details"
   : > "$path/test-volumes"
+}
+
+write_structured_nft_fixture() {
+  local destination=$1 policy=$2 include_network=$3 bridge=$4 ipv4=$5 ipv6=$6 include_raw=${7:-1}
+  {
+    printf 'table ip nat {\n chain POSTROUTING {\n  type nat hook postrouting priority srcnat; policy accept;\n'
+    if [[ $include_network == v4 ]]; then
+      printf '  ip saddr %s oifname != "%s" counter packets COUNTER bytes COUNTER masquerade\n' "$ipv4" "$bridge"
+    fi
+    printf ' }\n}\ntable ip filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy accept;\n }\n chain DOCKER-FORWARD {\n'
+    if [[ $include_network == v4 ]]; then
+      printf '  iifname "%s" counter packets COUNTER bytes COUNTER accept\n' "$bridge"
+    elif [[ $include_network == ipv6 ]]; then
+      printf '  iifname "%s" oifname "%s" counter packets COUNTER bytes COUNTER accept\n' "$bridge" "$bridge"
+    fi
+    printf ' }\n chain DOCKER {\n'
+    if [[ $include_network == v4 ]]; then
+      printf '  iifname != "%s" oifname "%s" counter packets COUNTER bytes COUNTER drop\n' "$bridge" "$bridge"
+    fi
+    printf ' }\n chain DOCKER-BRIDGE {\n'
+    if [[ $include_network == v4 ]]; then
+      printf '  oifname "%s" counter packets COUNTER bytes COUNTER jump DOCKER\n' "$bridge"
+    fi
+    printf ' }\n chain DOCKER-CT {\n'
+    if [[ $include_network == v4 ]]; then
+      printf '  oifname "%s" ct state related,established counter packets COUNTER bytes COUNTER accept\n' "$bridge"
+    fi
+    printf ' }\n chain DOCKER-INTERNAL {\n'
+    if [[ $include_network == ipv6 ]]; then
+      printf '  ip saddr != %s oifname "%s" counter packets COUNTER bytes COUNTER drop\n' "$ipv4" "$bridge"
+      printf '  ip daddr != %s iifname "%s" counter packets COUNTER bytes COUNTER drop\n' "$ipv4" "$bridge"
+    fi
+    printf ' }\n}\ntable ip6 nat {\n chain DOCKER {\n'
+    if [[ $include_network == ipv6 ]]; then
+      printf '  iifname "%s" oifname "%s" counter packets COUNTER bytes COUNTER accept\n' "$bridge" "$bridge"
+    fi
+    printf ' }\n}\ntable ip6 filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy %s;\n }\n chain DOCKER-INTERNAL {\n' "$policy"
+    if [[ $include_network == ipv6 ]]; then
+      printf '  ip6 saddr != %s iifname != "%s" oifname "%s" counter packets COUNTER bytes COUNTER drop\n' "$ipv6" "$bridge" "$bridge"
+      printf '  ip6 daddr != %s iifname "%s" oifname != "%s" counter packets COUNTER bytes COUNTER drop\n' "$ipv6" "$bridge" "$bridge"
+    fi
+    printf ' }\n}\n'
+    if [[ $include_raw == 1 ]]; then
+      printf 'table ip raw {\n chain PREROUTING {\n  type filter hook prerouting priority raw; policy accept;\n }\n}\n'
+    fi
+  } > "$destination"
 }
 
 make_network_fixture postinstall '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' 'table ip6 filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy accept;\n }\n}' 0 0
 make_network_fixture first-network-init '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' 'table ip6 filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy accept;\n }\n}' 0 0
 printf 'deploy-01c-mock-1\n' > "$raw/network-first-network-init/test-networks"
+printf 'c407415bf2c0%052d\tdeploy-01c-mock-1\tbridge\tbr-c407415bf2c0\t172.18.0.0/16\t\n' 0 > "$raw/network-first-network-init/test-network-details"
 make_network_fixture pre-business '*raw\n:PREROUTING ACCEPT [COUNTERS]\n:OUTPUT ACCEPT [COUNTERS]\nCOMMIT\n*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' '*filter\n:FORWARD DROP [COUNTERS]\nCOMMIT' 'table ip6 filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy drop;\n }\n}\ntable ip raw {\n chain PREROUTING {\n  type filter hook prerouting priority raw; policy accept;\n }\n}' 1 1
+write_structured_nft_fixture "$raw/network-postinstall/nft" accept 0 br-c407415bf2c0 172.18.0.0/16 fd42:1c::/64 0
+write_structured_nft_fixture "$raw/network-first-network-init/nft" accept v4 br-c407415bf2c0 172.18.0.0/16 fd42:1c::/64
+write_structured_nft_fixture "$raw/network-pre-business/nft" drop 0 br-1145bfd54216 172.18.0.0/16 fd42:1c::/64
 cp -a "$raw/network-pre-business" "$raw/network-after-cleanup"
 printf '%s\n' after-cleanup > "$raw/network-after-cleanup/.complete"
 initialization_output=$(review_docker_global_initialization postinstall pre-business)
 grep -q 'DOCKER_GLOBAL_INITIALIZATION_REVIEW=PASS' <<< "$initialization_output"
 grep -q 'DOCKER_GLOBAL_INITIALIZATION_TEST-VOLUMES=UNCHANGED' <<< "$initialization_output"
 compare_network_state postinstall first-network-init 1 >/dev/null
-compare_network_state postinstall pre-business 1 >/dev/null
+cp "$raw/network-pre-business/sysctls" "$tmp/pre-business.sysctls"
 cp -a "$raw/network-pre-business" "$raw/network-before-ipv6-network"
 printf 'before-ipv6-network\n' > "$raw/network-before-ipv6-network/.complete"
+sed -i 's/net.ipv6.conf.all.forwarding=1/net.ipv6.conf.all.forwarding=0/; s/net.ipv6.conf.default.forwarding=1/net.ipv6.conf.default.forwarding=0/' "$raw/network-before-ipv6-network/sysctls"
+write_structured_nft_fixture "$raw/network-before-ipv6-network/nft" accept 0 br-1145bfd54216 172.18.0.0/16 fd42:1c::/64
+compare_network_state first-network-init before-ipv6-network 1 >/dev/null
 cp -a "$raw/network-before-ipv6-network" "$raw/network-ipv6-network-created"
 printf 'ipv6-network-created\n' > "$raw/network-ipv6-network-created/.complete"
+sed -i 's/net.ipv6.conf.all.forwarding=0/net.ipv6.conf.all.forwarding=1/; s/net.ipv6.conf.default.forwarding=0/net.ipv6.conf.default.forwarding=1/' "$raw/network-ipv6-network-created/sysctls"
 printf 'deploy-01c-mock-1\n' > "$raw/network-ipv6-network-created/test-networks"
-printf '%s\n' '[COUNTERS] -A DOCKER-FORWARD -i br-0123456789ab -o br-0123456789ab -j ACCEPT' >> "$raw/network-ipv6-network-created/iptables-v4"
-printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -s 172.18.0.0/16 -o br-0123456789ab -j DROP' >> "$raw/network-ipv6-network-created/iptables-v4"
-printf '%s\n' '[COUNTERS] -A DOCKER-FORWARD -i br-0123456789ab -o br-0123456789ab -j ACCEPT' >> "$raw/network-ipv6-network-created/iptables-v6"
-printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -s <IPV6>/64 ! -i br-0123456789ab -o br-0123456789ab -j DROP' >> "$raw/network-ipv6-network-created/iptables-v6"
-printf '%s\n' '        iifname "br-0123456789ab" oifname "br-0123456789ab" counter packets COUNTER bytes COUNTER accept' >> "$raw/network-ipv6-network-created/nft"
+printf '1145bfd54216%052d\tdeploy-01c-mock-1-ipv6\tbridge\tbr-1145bfd54216\t172.18.0.0/16\tfd42:1c::/64\n' 0 > "$raw/network-ipv6-network-created/test-network-details"
+write_structured_nft_fixture "$raw/network-ipv6-network-created/nft" drop ipv6 br-1145bfd54216 172.18.0.0/16 fd42:1c::/64
+cp "$raw/network-pre-business/nft" "$raw/network-after-cleanup/nft"
+printf '%s\n' '[COUNTERS] -A DOCKER-FORWARD -i br-1145bfd54216 -o br-1145bfd54216 -j ACCEPT' >> "$raw/network-ipv6-network-created/iptables-v4"
+printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -s 172.18.0.0/16 -o br-1145bfd54216 -j DROP' >> "$raw/network-ipv6-network-created/iptables-v4"
+printf '%s\n' '[COUNTERS] -A DOCKER-FORWARD -i br-1145bfd54216 -o br-1145bfd54216 -j ACCEPT' >> "$raw/network-ipv6-network-created/iptables-v6"
+printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -s fd42:1c::/64 ! -i br-1145bfd54216 -o br-1145bfd54216 -j DROP' >> "$raw/network-ipv6-network-created/iptables-v6"
+printf '%s\n' '        iifname "br-1145bfd54216" oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER accept' >> "$raw/network-ipv6-network-created/nft"
 printf '%s\n' \
-  '        ip saddr != 172.18.0.0/16 oifname "br-0123456789ab" counter packets COUNTER bytes COUNTER drop' \
-  '        ip daddr != 172.18.0.0/16 iifname "br-0123456789ab" counter packets COUNTER bytes COUNTER drop' \
-  '        ip6 saddr != fd42:1c::/64 iifname != "br-0123456789ab" oifname "br-0123456789ab" counter packets COUNTER bytes COUNTER drop' \
-  '        ip6 daddr != fd42:1c::/64 iifname "br-0123456789ab" oifname != "br-0123456789ab" counter packets COUNTER bytes COUNTER drop' >> "$raw/network-ipv6-network-created/nft"
+  '        ip saddr != 172.18.0.0/16 oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop' \
+  '        ip daddr != 172.18.0.0/16 iifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop' \
+  '        ip6 saddr != fd42:1c::/64 iifname != "br-1145bfd54216" oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop' \
+  '        ip6 daddr != fd42:1c::/64 iifname "br-1145bfd54216" oifname != "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop' >> "$raw/network-ipv6-network-created/nft"
 compare_network_state before-ipv6-network ipv6-network-created 1 >/dev/null
+structured_context="$raw/before-ipv6-network-to-ipv6-network-created.network-context"
+structured_after="$tmp/structured-nft-after"
+cp "$raw/network-ipv6-network-created/nft" "$structured_after"
+sed 's/br-1145bfd54216/br-000000000000/' "$structured_after" > "$tmp/wrong-bridge.nft"
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-bridge.nft" "$structured_context" before-ipv6-network; then
+  echo 'structured nftables comparison accepted a rule attached to the wrong bridge' >&2
+  exit 1
+fi
+sed 's/table ip6 nat/table ip6 filter/' "$structured_after" > "$tmp/wrong-table.nft"
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-table.nft" "$structured_context" before-ipv6-network; then
+  echo 'structured nftables comparison accepted a rule in the wrong table' >&2
+  exit 1
+fi
+sed 's/policy drop;/policy accept;/' "$structured_after" > "$tmp/wrong-policy.nft"
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-policy.nft" "$structured_context" before-ipv6-network; then
+  echo 'structured nftables comparison accepted the wrong chain policy' >&2
+  exit 1
+fi
+sed '/chain DOCKER-FORWARD {/a\  tcp dport 22 counter packets 0 bytes 0 accept' "$structured_after" > "$tmp/unknown-rule.nft"
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/unknown-rule.nft" "$structured_context" before-ipv6-network; then
+  echo 'structured nftables comparison accepted an unknown rule' >&2
+  exit 1
+fi
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/missing.nft" "$structured_context" before-ipv6-network; then
+  echo 'structured nftables comparison accepted a missing snapshot' >&2
+  exit 1
+fi
 compare_network_state ipv6-network-created pre-business 1 >/dev/null
 compare_network_state pre-business after-cleanup
 verify_business_resources_clean
@@ -321,4 +407,83 @@ if MOCK_SED_FAIL=1 compare_network_state good unreadable-source >/dev/null 2>&1;
   echo 'comparison accepted a snapshot read/normalization failure' >&2
   exit 1
 fi
+
+fixture="$here/testdata/r4-firewall-diffs.txt"
+[[ -r $fixture ]]
+replay_dir="$tmp/r4-replay"
+mkdir -p "$replay_dir"
+extract_fixture_block() {
+  local marker=$1 destination=$2
+  awk -v marker="BEGIN $marker" '
+    $0 == marker { active = 1; next }
+    active && $0 == "END" { found = 1; exit }
+    active { print }
+    END { if (!found) exit 1 }
+  ' "$fixture" > "$destination"
+}
+id_v4="c407415bf2c0$(printf '%052d' 0)"
+id_v6="1145bfd54216$(printf '%052d' 0)"
+printf 'ADD\t%s\tdeploy-01c-mock-1\tbridge\tbr-c407415bf2c0\t<IPV4>/16\t\n' "$id_v4" > "$replay_dir/v4.context"
+printf 'ADD\t%s\tdeploy-01c-mock-1-ipv6\tbridge\tbr-1145bfd54216\t<IPV4>/16\t<IPV6>/64\n' "$id_v6" > "$replay_dir/v6.context"
+for marker in \
+  postinstall_TO_first-network-init_iptables-v4 \
+  first-network-init_TO_pre-business_iptables-v4 \
+  before-ipv6-network_TO_ipv6-network-created_iptables-v4 \
+  ipv6-network-created_TO_pre-business_iptables-v4; do
+  extract_fixture_block "$marker" "$replay_dir/$marker.diff"
+  context="$replay_dir/v4.context"
+  [[ $marker == before-ipv6-network_TO_ipv6-network-created_iptables-v4 || $marker == ipv6-network-created_TO_pre-business_iptables-v4 ]] && context="$replay_dir/v6.context"
+  docker_transient_firewall_diff_allowed iptables-v4 "$replay_dir/$marker.diff" "$context"
+done
+for marker in \
+  first-network-init_TO_pre-business_iptables-v6 \
+  before-ipv6-network_TO_ipv6-network-created_iptables-v6 \
+  ipv6-network-created_TO_pre-business_iptables-v6; do
+  extract_fixture_block "$marker" "$replay_dir/$marker.diff"
+  docker_transient_firewall_diff_allowed iptables-v6 "$replay_dir/$marker.diff" "$replay_dir/v6.context"
+done
+for marker in \
+  postinstall_TO_first-network-init_nft \
+  first-network-init_TO_pre-business_nft \
+  before-ipv6-network_TO_ipv6-network-created_nft \
+  ipv6-network-created_TO_pre-business_nft; do
+  extract_fixture_block "$marker" "$replay_dir/$marker.diff"
+  context="$replay_dir/v4.context"
+  [[ $marker == before-ipv6-network_TO_ipv6-network-created_nft || $marker == ipv6-network-created_TO_pre-business_nft ]] && context="$replay_dir/v6.context"
+  docker_transient_firewall_diff_allowed nft "$replay_dir/$marker.diff" "$context"
+done
+extract_fixture_block postinstall_TO_first-network-init_iptables-v4 "$replay_dir/init-v4.source"
+awk '/^\+\*raw$|^\+:PREROUTING ACCEPT|^\+:OUTPUT ACCEPT|^\+COMMIT$/' "$replay_dir/init-v4.source" > "$replay_dir/init-v4.diff"
+docker_initialization_diff_allowed iptables-v4 "$replay_dir/init-v4.diff"
+extract_fixture_block before-ipv6-network_TO_ipv6-network-created_iptables-v6 "$replay_dir/init-v6.source"
+awk '/^-:FORWARD ACCEPT|^\+:FORWARD DROP/' "$replay_dir/init-v6.source" > "$replay_dir/init-v6.diff"
+docker_initialization_diff_allowed iptables-v6 "$replay_dir/init-v6.diff"
+extract_fixture_block postinstall_TO_first-network-init_nft "$replay_dir/init-nft-v4.source"
+extract_fixture_block before-ipv6-network_TO_ipv6-network-created_nft "$replay_dir/init-nft-v6.source"
+{
+  awk '/^\+table ip raw \{|^\+[[:space:]]+chain PREROUTING \{|^\+[[:space:]]+type filter hook prerouting priority raw; policy accept;|^\+[[:space:]]*\}/' "$replay_dir/init-nft-v4.source"
+  awk '/^-[[:space:]]+type filter hook forward priority filter; policy accept;|^\+[[:space:]]+type filter hook forward priority filter; policy drop;/' "$replay_dir/init-nft-v6.source"
+} > "$replay_dir/init-nft.diff"
+docker_initialization_diff_allowed nft "$replay_dir/init-nft.diff"
+cp "$replay_dir/postinstall_TO_first-network-init_iptables-v4.diff" "$replay_dir/unexpected.diff"
+printf '%s\n' '+[COUNTERS] -A INPUT -p tcp --dport 22 -j ACCEPT' >> "$replay_dir/unexpected.diff"
+if docker_transient_firewall_diff_allowed iptables-v4 "$replay_dir/unexpected.diff" "$replay_dir/v4.context"; then
+  echo 'artifact replay accepted an unrelated IPv4 rule' >&2
+  exit 1
+fi
+sed 's/br-c407415bf2c0/br-000000000000/g' "$replay_dir/postinstall_TO_first-network-init_iptables-v4.diff" > "$replay_dir/unknown-bridge.diff"
+if docker_transient_firewall_diff_allowed iptables-v4 "$replay_dir/unknown-bridge.diff" "$replay_dir/v4.context"; then
+  echo 'artifact replay accepted a bridge not tied to the inspected network ID' >&2
+  exit 1
+fi
+if docker_transient_firewall_diff_allowed nft "$replay_dir/postinstall_TO_first-network-init_nft.diff" "$replay_dir/v6.context"; then
+  echo 'artifact replay accepted an nft rule set bound to the wrong bridge/subnet context' >&2
+  exit 1
+fi
+grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_IPTABLES-V4=UNCHANGED$' "$fixture"
+grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_IPTABLES-V6=UNCHANGED$' "$fixture"
+grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_NFT=UNCHANGED$' "$fixture"
+grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_SYSCTLS=UNCHANGED$' "$fixture"
+grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_TEST-NETWORKS=UNCHANGED$' "$fixture"
+echo 'R4_FIREWALL_ARTIFACT_REPLAY=PASS IPv4 IPv6 nftables transient add/remove strict cleanup negative rules wrong bridge wrong subnet'
 echo "RUNNER_ACCEPTANCE_HELPERS=PASS JQ_CASES=$jq_cases"
