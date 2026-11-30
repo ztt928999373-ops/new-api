@@ -19,9 +19,9 @@ import tempfile
 import time
 from urllib.parse import quote
 
-IMAGE = 'ghcr.io/ztt928999373-ops/suanjie-api@sha256:725d45a3fe8deb3155950a0935bc9873bf0439ef99a425be2dd5f13cbaa21ddf'
-REVISION = 'cd8937c602640fc31c0144994a73266c3d792782'
-CONFIG = 'sha256:a0cc42d43e45ee9ccf69bc12fad8e7c150df78867817dfc727e155e7b186f66a'
+IMAGE = 'ghcr.io/ztt928999373-ops/suanjie-api@sha256:3a71425ae5187bc14f12f8d7bb698ac48b9a65c8bbc8f7a930619f1c2ef0bfc0'
+REVISION = '080ae0d61f6f4c33b3e5ee292b85822d12153b4f'
+CONFIG = 'sha256:585b78a2b9a99b9343bd6f671f26bf4f7a01c02336cec86264c3ff95c48485b5'
 MIN_FREE = 5 * 1024**3
 DIAGNOSTIC_BYTES = 64 * 1024
 DIAGNOSTIC_TIMEOUT = 15
@@ -31,9 +31,9 @@ SENSITIVE_FIELD = re.compile(
 LABEL = 'io.suanjie.d2.acceptance'
 OPTIONS = ('RegisterEnabled', 'PasswordRegisterEnabled', 'payment_setting.compliance_confirmed')
 LICENSES = {
-    'LICENSE': '8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef',
-    'NOTICE': '528067fcdf4f9d7e3fdb489d02cbdd36a0efa63fc2eb1686340612c26beb9f33',
-    'THIRD-PARTY-LICENSES.md': '3848811f99c7b7ad802eea23775ccd262228c980f81eef64027f587689b0841d',
+    'LICENSE': '6f1e622c82a380075843bb084a7ec3b1f1d12a4a02526d75e78b0924a860aa75',
+    'NOTICE': '903b9ca441be6912459551f39b70338ee7a410eba6cce097043cf006622bd6bc',
+    'THIRD-PARTY-LICENSES.md': '615e247031cbac3611bf2d7238431ff4a3bd3cff5b8a6158f60eeb85b7dd7b48',
 }
 PHASES = ('capacity', 'pull', 'identity', 'seed', 'licenses', 'startup', 'health', 'network',
           'policy', 'stopped_database', 'restart_persistence', 'final_database', 'cleanup')
@@ -137,8 +137,9 @@ class Acceptance:
             self.state = {'container': name, 'volume': name + '-data', 'owner': name}
             self.state_file.write_text(json.dumps(self.state))
             self.state_file.chmod(0o600)
-        self.report = {'image': IMAGE, 'image_revision': REVISION,
-                       'verifier_sha': env.get('GITHUB_SHA'), 'phases': {p: 'not_run' for p in PHASES}}
+        self.report = {'image': IMAGE, 'image_revision': REVISION, 'config_digest': CONFIG,
+                       'acceptance_tool_sha': env.get('GITHUB_SHA'),
+                       'phases': {p: 'not_run' for p in PHASES}}
         self.phase = 'capacity'
 
     def call(self, command, timeout=120, env=None):

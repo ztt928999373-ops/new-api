@@ -1,6 +1,7 @@
 """Offline guards only: these tests do not pull or start an image."""
 import json
 import base64
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -31,6 +32,27 @@ class Guards(unittest.TestCase):
 
     def job(self):
         return d2.Acceptance(self.root, {})
+
+    def test_pinned_image_matches_published_release_and_license_files(self):
+        self.assertEqual(d2.IMAGE, 'ghcr.io/ztt928999373-ops/suanjie-api@sha256:3a71425ae5187bc14f12f8d7bb698ac48b9a65c8bbc8f7a930619f1c2ef0bfc0')
+        self.assertEqual(d2.REVISION, '080ae0d61f6f4c33b3e5ee292b85822d12153b4f')
+        self.assertEqual(d2.CONFIG, 'sha256:585b78a2b9a99b9343bd6f671f26bf4f7a01c02336cec86264c3ff95c48485b5')
+        self.assertEqual(d2.LICENSES, {
+            'LICENSE': '6f1e622c82a380075843bb084a7ec3b1f1d12a4a02526d75e78b0924a860aa75',
+            'NOTICE': '903b9ca441be6912459551f39b70338ee7a410eba6cce097043cf006622bd6bc',
+            'THIRD-PARTY-LICENSES.md': '615e247031cbac3611bf2d7238431ff4a3bd3cff5b8a6158f60eeb85b7dd7b48',
+        })
+        source_root = Path(__file__).resolve().parents[2]
+        for name, digest in d2.LICENSES.items():
+            self.assertEqual(hashlib.sha256((source_root / name).read_bytes()).hexdigest(), digest)
+
+    def test_report_distinguishes_image_source_from_acceptance_tool_commit(self):
+        tool_sha = 'a' * 40
+        job = d2.Acceptance(self.root, {'GITHUB_SHA': tool_sha})
+        self.assertEqual(job.report['image_revision'], '080ae0d61f6f4c33b3e5ee292b85822d12153b4f')
+        self.assertEqual(job.report['config_digest'], d2.CONFIG)
+        self.assertEqual(job.report['acceptance_tool_sha'], tool_sha)
+        self.assertNotEqual(job.report['image_revision'], job.report['acceptance_tool_sha'])
 
     def test_only_trusted_product_dispatch(self):
         good = {'GITHUB_REPOSITORY': 'ztt928999373-ops/new-api', 'GITHUB_REF': 'refs/heads/product/v1',
