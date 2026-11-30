@@ -1,6 +1,6 @@
 # 算介 API：Ubuntu 24.04 单节点私有部署（DEPLOY-02）
 
-**先跑合成验收，再决定是否启动私有实例。** 当前只交付资产，不代表真实镜像构建、容器启动或恢复已通过。应用源码固定为已合并的 `product/v1` 提交 `6132c5d8cb5d95e28a6444af4def7da780c2776f`。部署候选在 `codex/deploy-01c-actions` 分支，通过 PR #66 审核；运行验收前必须由所有者审核 PR 当前精确 HEAD、将 PR 标记为 Ready，并在该 SHA 上添加 `deploy-01c-run-approved` 标签。新提交不会继承旧 SHA 的授权，分支名本身不是执行批准。本分支只包含部署资产，不使用根目录 Compose、官方应用 `latest`、旧 D3 SQLite 镜像或资金候选版本。
+**固定镜像部署准备（DEPLOY-02C）。** R10 历史宿主网络验收基线为源码 SHA `6132c5d8cb5d95e28a6444af4def7da780c2776f`；它不是当前部署镜像。当前部署镜像源码 SHA 为 `bc610398bc61fb5822399bd357ff8fb8488b9be6`，固定 Manifest Digest 为 `sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c`，Config Digest 为 `sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5`。`manage.sh` 当前工具 SHA 是实际部署资产 Git 提交 SHA，与镜像源码 SHA 分开记录。正式服务器路径只允许导入并校验固定 GHCR Digest，`manage.sh build` 明确拒绝冷构建；镜像发布与动态生命周期验收仍需各自审批。本 PR 的普通 CI 不触发 Docker 生命周期 Workflow。
 
 Hosted Runner 网络验收分别记录 Docker 安装后基线、网络初始化中间快照、首次网络测试结束后的 `pre-business` 基线和业务清理后的快照。Docker 全局初始化只审核 `postinstall` 到 `pre-business` 的最终持久差异；中间快照中的临时变化只接受已核验的 Docker IPv6 初始化差异、精确 Docker 桥接规则形态及本次 run 的测试资源名；业务清理要求 `pre-business` 与 `after-cleanup` 的防火墙、sysctl、服务、监听及资源清单严格无差异。完整证据缺失或存在未知变化即失败。该流程不代表宿主软件包回滚。Root 初始化容器 stdout 仅承载单个凭据 JSON，阶段诊断仅写 stderr；凭据文件须为宿主 UID/GID 所有、0600 且恢复容器只读挂载，报告不包含凭据值。
 
@@ -12,7 +12,7 @@ Hosted Runner 网络验收分别记录 Docker 安装后基线、网络初始化�
 
 公网生产仍要求云侧与宿主入站默认拒绝、管理 SSH 来源受限、IPv4/IPv6 暴露逐项核验，并完成 UFW/宿主防火墙与 Docker 规则的独立验证、HTTPS 和公网管理隔离。不得因本次私有测试例外推定生产安全放行。`DEPLOY-UFW-01` 的规则级恢复/回滚实测及 `DEPLOY-KERNEL-01` 的内核兼容性与 Retbleed 处置仍是独立专项，均未通过或关闭。阿里云轻量应用服务器不支持配置 IPv6 地址；其他实例类型仍须独立核查 IPv6 地址、路由和防火墙。
 
-使用所有者批准的专用 Ubuntu 24.04 amd64 主机。建议小流量从 2 vCPU / 4 GiB / 60 GiB SSD 起步；若同机冷构建，优先 4 vCPU / 8 GiB，另备加密异地备份空间。实际容量以预验和使用量为准。不要在现有 Docker、数据库或网关主机照抄安装。勿启用 Docker direct routing、routed 网络或无防护端口转发；不依赖 UFW 单独兜底 Docker 映射。Docker socket 权限等效宿主高权限，不加入 deploy 的 docker 组，不授予 deploy Docker socket，不开放远程 Docker API。该服务器当前 49 GiB 根盘约有 44 GiB 可用，已满足本阶段安装前的静态空间检查；镜像构建峰值和长期数据库/备份容量仍须在 Linux 上实测。
+使用所有者批准的专用 Ubuntu 24.04 amd64 主机。建议小流量从 2 vCPU / 4 GiB / 60 GiB SSD 起步；使用已验收的固定 Digest 避免该主机冷构建。另备加密异地备份空间。实际容量以预验和使用量为准。不要在现有 Docker、数据库或网关主机照抄安装。勿启用 Docker direct routing、routed 网络或无防护端口转发；不依赖 UFW 单独兜底 Docker 映射。Docker socket 权限等效宿主高权限，不加入 deploy 的 docker 组，不授予 deploy Docker socket，不开放远程 Docker API。该服务器当前 49 GiB 根盘约有 44 GiB 可用，已满足本阶段安装前的静态空间检查；长期数据库/备份容量仍须在 Linux 上实测。
 
 Docker 安装尚未获批，以下仅为执行计划，不得照此提前安装。获批后先核验现有 Docker/容器包、APT 源及候选依赖；若有冲突先停下审核。仅从 Docker 官方 Ubuntu 24.04 APT 源和签名 keyring 获取包；对照 Docker 官方安装文档核验仓库公钥指纹，使用 `gpg --show-keys --with-fingerprint /etc/apt/keyrings/docker.asc` 留存结果，指纹不符即停止。记录当天仓库中经审核的 `docker-ce`、`docker-ce-cli`、`containerd.io`、`docker-buildx-plugin`、`docker-compose-plugin` 精确版本，再用 apt 的 `package=version` 形式安装，不使用浮动最新版。Docker 官方文档提供查询可用版本并按版本安装的流程；安装后记录包版本和 `docker version` / `docker compose version` 输出。详见 [Docker Ubuntu 官方文档](https://docs.docker.com/engine/install/ubuntu/)。
 
@@ -53,22 +53,22 @@ sudo docker compose version
 
 ## 2. 固定镜像并完成隔离验收
 
-获取所有者审阅并批准的部署分支 checkout。仓库分支已推送供 PR #66 审核；执行前仍须核对 checkout 与所有者明确批准的 PR HEAD SHA 完全一致。若分支不可用，用所有者批准的私有介质转送已审阅的 bundle 或补丁；不要把资金候选差异或运行环境秘密一起传输。
+获取已合并到 `product/v1` 且经所有者批准的部署工具提交 checkout；执行前记录该部署工具 Git SHA。镜像源码 SHA 与部署工具 SHA 不同，必须分别核对。若 checkout 不可用，用所有者批准的私有介质转送已审阅的 bundle 或补丁；不要把资金候选差异或运行环境秘密一起传输。
 
 ```bash
 # 分支已由所有者发布时：
-git clone --branch codex/deploy-01c-actions https://github.com/ztt928999373-ops/new-api.git ~/suanjie-deploy
+git clone --branch product/v1 https://github.com/ztt928999373-ops/new-api.git ~/suanjie-deploy
 cd ~/suanjie-deploy
-base=6132c5d8cb5d95e28a6444af4def7da780c2776f
+base=d9016478ebe51d39618376dcd44a671c74ca308f
 test "$(git rev-parse "$base^{commit}")" = "$base"
 git merge-base --is-ancestor "$base" HEAD
 git diff --stat "$base" HEAD
 ```
 
-核验部署分支 HEAD 是所有者批准的部署提交，且相对于基准只有部署资产。仅非秘密的 `deploy/private/init-db.sql` 和 `deploy/private/smoke.mjs` bind-mount 给非 Root 容器用户，应为模式 0644；若 checkout 的 umask 更严格，仅对这两个已核验的源码文件调整可读权限，绝不改 `.env` 或备份权限。若已有 D2 人工审核发布、且得到该**同一源码**的 GHCR 不可变 digest，优先 `bash deploy/private/manage.sh import "$APP_GHCR_DIGEST"`；变量必须是 `ghcr.io/ztt928999373-ops/suanjie-api@sha256:<64位>`。仅有 CI PASS 或 `sha-…` 标签不是已发布证明。私有 GHCR 的读取授权另行配置，勿把访问令牌写入本目录或命令行。没有可核验的同版 digest 时，从 Git 对象冷构建：
+核验 HEAD 是所有者批准的部署工具提交。仅非秘密的 `deploy/private/init-db.sql` 和 `deploy/private/smoke.mjs` bind-mount 给非 Root 容器用户，应为模式 0644；若 checkout 的 umask 更严格，仅对这两个已核验的源码文件调整可读权限，绝不改 `.env` 或备份权限。当前正式部署目标只能使用本文固定的 GHCR Manifest Digest，运行 `manage.sh import` 拉取并核验，不接受其他 digest/tag，不向该命令传递镜像参数。该固定包公开可拉取；若拉取或身份/许可证校验失败即停止。`manage.sh build` 永远拒绝执行，禁止在 2核4GiB 目标主机冷构建；发布其他镜像必须走独立 D2 审核及批准。
 
 ```bash
-bash deploy/private/manage.sh build
+bash deploy/private/manage.sh import
 ```
 
 构建只将固定 Git 对象归档传给仓库根 Dockerfile，复用冻结 Bun 依赖、固定构建镜像和后端嵌入前端流程。不会从工作目录复制私有文件，不推送镜像。构建/导入均核验 Linux amd64、OCI 源码 revision、来源、入口及镜像内三份许可文件的 SHA-256；记录输出的镜像 ID。已有同标签镜像不会被导入操作覆盖。镜像标签和本机 Docker 管理员同属信任边界，不是签名证明。
@@ -143,4 +143,4 @@ bash deploy/private/manage.sh start "$new_state"
 
 ## 5. 许可证与验收边界
 
-遵循基准 `LICENSE`、`NOTICE`、`THIRD-PARTY-LICENSES.md`；镜像保留三者，UI 保留 New API 贡献者署名、QuantumNous 原项目可见链接；明确标记算介修改。按 AGPL §13 向远程交互用户显著提供与运行镜像对应的免费源码获取方式，含适用的构建及部署材料，不包含运行秘密；许可证合规不能替代供应商转售授权和商业运营审核。执行人还需验证 Linux Docker 冷构建、实际 PostgreSQL 启动及恢复演练，Windows 静态核验不能代替这些结果。
+遵循基准 `LICENSE`、`NOTICE`、`THIRD-PARTY-LICENSES.md`；镜像保留三者，UI 保留 New API 贡献者署名、QuantumNous 原项目可见链接；明确标记算介修改。按 AGPL §13 向远程交互用户显著提供与运行镜像对应的免费源码获取方式，含适用的构建及部署材料，不包含运行秘密；许可证合规不能替代供应商转售授权和商业运营审核。固定镜像 PostgreSQL 生命周期验收须在获批后通过手动 Workflow 执行；不在目标服务器冷构建，也不把 CI 结果当作服务器部署验收。

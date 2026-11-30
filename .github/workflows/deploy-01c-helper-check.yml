@@ -53,3 +53,7 @@ jobs:
       - name: Run persistent log retention tests
         shell: bash
         run: bash deploy/private/test-log-retention.sh
+
+      - name: Verify fixed deployment image and reject cold builds
+        shell: bash
+        run: bash deploy/private/test-manage-image.sh

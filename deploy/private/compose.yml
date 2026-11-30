@@ -1,7 +1,7 @@
 # Only use with manage.sh; never use the repository's example Compose on this host.
 services:
   app:
-    image: suanjie-api:sha-6132c5d8cb5d95e28a6444af4def7da780c2776f
+    image: ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c
     platform: linux/amd64
     pull_policy: never
     restart: unless-stopped

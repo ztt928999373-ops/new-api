@@ -13,7 +13,7 @@ readonly original="$root/original"
 readonly restored="$root/restored"
 readonly app_port=39129
 readonly restore_port=39130
-readonly expected_revision=6132c5d8cb5d95e28a6444af4def7da780c2776f
+readonly expected_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
 readonly bun_image=oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d
 source "$here/persistence-acceptance-helpers.sh"
 

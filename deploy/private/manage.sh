@@ -6,8 +6,10 @@ export LC_ALL=C
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(git -C "$here" rev-parse --show-toplevel)
-revision=6132c5d8cb5d95e28a6444af4def7da780c2776f
-image="suanjie-api:sha-$revision"
+revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
+image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c'
+config_digest='sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5'
+tool_revision=$(git -C "$repo" rev-parse HEAD)
 source_url=https://github.com/ztt928999373-ops/new-api
 unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 unset PRIVATE_PROJECT PRIVATE_POSTGRES_IMAGE PRIVATE_PORT PRIVATE_DB_ADMIN_PASSWORD PRIVATE_DB_PASSWORD PRIVATE_SESSION_SECRET PRIVATE_CRYPTO_SECRET
@@ -31,7 +33,13 @@ check_docker() {
 }
 
 verify_image() {
-    local ref=$1 meta file expected actual
+    local ref=$1 meta file expected actual image_id repo_digests
+    [[ $ref == "$image" ]] || die 'Application image reference is not the reviewed digest.'
+    image_id=$(docker_local image inspect --format '{{.Id}}' "$ref")
+    [[ $image_id == "$config_digest" ]] || die 'Application image config digest does not match the reviewed image.'
+    repo_digests=$(docker_local image inspect --format '{{json .RepoDigests}}' "$ref")
+    jq -e --arg image "$image" 'type == "array" and index($image) != null' <<<"$repo_digests" >/dev/null \
+        || die 'Application image RepoDigests does not contain the reviewed manifest digest.'
     meta=$(docker_local image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{index .Config.Labels "org.opencontainers.image.source"}} {{index .Config.Labels "org.opencontainers.image.licenses"}} {{json .Config.Entrypoint}}' "$ref")
     [[ $meta == "linux/amd64 $revision $source_url AGPL-3.0-only [\"/new-api\"]" ]] || die 'Application image identity does not match the approved source.'
     for file in LICENSE NOTICE THIRD-PARTY-LICENSES.md; do
@@ -94,8 +102,8 @@ compose() {
     docker_local compose --env-file "$state/.env" -p "$project" -f "$here/compose.yml" "${overlay[@]}" "$@"
 }
 
-check_app_tag() {
-    [[ $(docker_local image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image") == "$revision" ]] || die 'Application image not prepared for this revision.'
+check_app_image() {
+    verify_image "$image"
 }
 
 validate_plan() {
@@ -148,35 +156,19 @@ require_fresh_project() {
 
 action=${1:-}
 case $action in
-    build|import)
+    build)
+        die 'Cold builds are disabled for this deployment target; import the reviewed GHCR digest instead.' ;;
+    import)
         check_docker
         [[ $(git -C "$repo" rev-parse --verify "$revision^{commit}") == "$revision" ]] || die 'Required source object not found.'
-        if [[ $action == build ]]; then
-            [[ $# == 1 ]] || die 'Usage: manage.sh build'
-            if ! docker_local image inspect "$image" >/dev/null 2>&1; then
-                # Git archive excludes dirty files, private state and the deployment branch itself.
-                git -C "$repo" archive --format=tar "$revision" |
-                    docker_local buildx build --platform linux/amd64 --load --provenance=false \
-                        --label "org.opencontainers.image.revision=$revision" \
-                        --label "org.opencontainers.image.version=sha-$revision" \
-                        --label "org.opencontainers.image.source=$source_url" \
-                        --label 'org.opencontainers.image.licenses=AGPL-3.0-only' -t "$image" -
-            fi
-        else
-            [[ $# == 2 && $2 =~ ^ghcr\.io/ztt928999373-ops/suanjie-api@sha256:[a-f0-9]{64}$ ]] || die 'Provide the approved D2 GHCR digest, not a tag.'
-            docker_local pull --platform linux/amd64 "$2"
-            verify_image "$2"
-            if docker_local image inspect "$image" >/dev/null 2>&1; then
-                [[ $(docker_local image inspect --format '{{.Id}}' "$image") == "$(docker_local image inspect --format '{{.Id}}' "$2")" ]] || die 'Existing local tag is a different image; do not overwrite it.'
-            else
-                docker_local image tag "$2" "$image"
-            fi
-        fi
+        [[ $# == 1 ]] || die 'Usage: manage.sh import'
+        docker_local pull --platform linux/amd64 "$image"
         verify_image "$image"
-        docker_local image inspect --format 'APP_IMAGE_ID={{.Id}}' "$image"
+        printf 'IMAGE_SOURCE_SHA=%s\nIMAGE_MANIFEST_DIGEST=%s\nIMAGE_CONFIG_DIGEST=%s\nDEPLOY_TOOL_SHA=%s\n' \
+            "$revision" "${image##*@}" "$config_digest" "$tool_revision"
         exit 0 ;;
     init|smoke|start|status|stop|stop-app|restart|backup|restore|prune-logs) ;;
-    *) die 'Usage: manage.sh build | import GHCR_DIGEST | init STATE PG_DIGEST [PORT] | smoke NEW_STATE PG_DIGEST | start/status/stop/stop-app/restart/prune-logs STATE | backup STATE | restore NEW_STATE TRUSTED_BACKUP [PORT]' ;;
+    *) die 'Usage: manage.sh import | init STATE PG_DIGEST [PORT] | smoke NEW_STATE PG_DIGEST | start/status/stop/stop-app/restart/prune-logs STATE | backup STATE | restore NEW_STATE TRUSTED_BACKUP [PORT]' ;;
 esac
 
 [[ ${2:-} == /* ]] || die 'An absolute private state path is required.'
@@ -204,7 +196,13 @@ case $action in
         for file in database.dump app-data.tar secrets.env versions.txt SHA256SUMS; do
             [[ -f $backup/$file && ! -L $backup/$file && -O $backup/$file && $(stat -c %a "$backup/$file") == 600 ]] || die 'Backup file is missing or not owner-only.'
         done
-        [[ $(cat "$backup/versions.txt") == "$(printf 'SOURCE_REVISION=%s\nPOSTGRES_IMAGE=%s\nAPP_IMAGE_ID=%s\n' "$revision" "$pg_image" "$expected_id")" ]] || die 'Backup requires its exact original app image and database reference.'
+        [[ $(wc -l < "$backup/versions.txt") == 5 ]] || die 'Backup version manifest has an invalid line count.'
+        mapfile -t backup_version_lines < "$backup/versions.txt"
+        [[ ${backup_version_lines[0]} == "SOURCE_REVISION=$revision" &&
+           ${backup_version_lines[1]} == "APP_IMAGE_REF=$image" &&
+           ${backup_version_lines[2]} =~ ^DEPLOY_TOOL_REVISION=[0-9a-f]{40}$ &&
+           ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
+           ${backup_version_lines[4]} == "APP_IMAGE_ID=$expected_id" ]] || die 'Backup requires valid original source, image and database identities.'
         # Recompute only the fixed files, rather than opening arbitrary paths from a manifest.
         [[ $(cd -- "$backup"; sha256sum database.dump app-data.tar secrets.env versions.txt) == "$(cat "$backup/SHA256SUMS")" ]] || die 'Backup checksums do not match.'
         suffix=$(openssl rand -hex 8)
@@ -265,9 +263,9 @@ case $action in
     stop) compose stop ;;
     stop-app) compose stop app ;;
     restart)
-        check_app_tag
+        check_app_image
         id=$(compose ps --all -q app)
-        [[ -n $id && $(docker_local inspect --format '{{.Image}}' "$id") == "$(docker_local image inspect --format '{{.Id}}' "$image")" ]] || die 'Existing app container does not match the approved local tag.'
+        [[ -n $id && $(docker_local inspect --format '{{.Image}}' "$id") == "$(docker_local image inspect --format '{{.Id}}' "$image")" ]] || die 'Existing app container does not match the approved image digest.'
         compose restart app
         # Wait without replacing services or applying new configuration.
         for ((i=0; i<36; i++)); do
@@ -278,13 +276,13 @@ case $action in
         die 'Application did not become healthy after restart.'
         ;;
     backup)
-        check_app_tag
+        check_app_image
         running=$(compose ps --status running -q app)
         [[ -z $running ]] || die 'Stop app before backup; it will not be restarted automatically.'
         app_id=$(compose ps --all -q app)
         [[ -n $app_id ]] || die 'An existing stopped app container is required.'
         app_image_id=$(docker_local inspect --format '{{.Image}}' "$app_id")
-        [[ $app_image_id == "$(docker_local image inspect --format '{{.Id}}' "$image")" ]] || die 'Stopped app and approved local tag differ.'
+        [[ $app_image_id == "$(docker_local image inspect --format '{{.Id}}' "$image")" ]] || die 'Stopped app and approved image digest differ.'
         check_pg17
         backup=$(mktemp -d "$state/backup-XXXXXXXXXX")
         compose exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec pg_dump -w -h 127.0.0.1 -U suanjie -d suanjie --format=custom --no-owner --no-acl' > "$backup/database.dump"
@@ -292,7 +290,8 @@ case $action in
         compose run --no-deps --rm -T --entrypoint tar app -C /data -cf - . > "$backup/app-data.tar"
         tar -tf "$backup/app-data.tar" >/dev/null
         cp -- "$state/.env" "$backup/secrets.env"
-        printf 'SOURCE_REVISION=%s\nPOSTGRES_IMAGE=%s\nAPP_IMAGE_ID=%s\n' "$revision" "$pg_image" "$app_image_id" > "$backup/versions.txt"
+        printf 'SOURCE_REVISION=%s\nAPP_IMAGE_REF=%s\nDEPLOY_TOOL_REVISION=%s\nPOSTGRES_IMAGE=%s\nAPP_IMAGE_ID=%s\n' \
+            "$revision" "$image" "$tool_revision" "$pg_image" "$app_image_id" > "$backup/versions.txt"
         ( cd -- "$backup"; sha256sum database.dump app-data.tar secrets.env versions.txt > SHA256SUMS )
         echo "Backup complete: $backup (contains secrets; encrypt before transfer)"
         ;;
