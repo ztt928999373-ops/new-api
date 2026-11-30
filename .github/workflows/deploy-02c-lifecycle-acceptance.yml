@@ -64,6 +64,8 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          source deploy/private/persistence-acceptance-helpers.sh
+          docker_local() { docker --host unix:///var/run/docker.sock "$@"; }
           evidence="$RUNNER_TEMP/deploy-02c"
           report="$evidence/report.txt"
           smoke_state="$evidence/smoke-state"
@@ -123,30 +125,16 @@ jobs:
           elif [[ -e $smoke_state || -L $smoke_state ]]; then
             inventory_status=1
           fi
-          for kind in containers volumes networks; do
-            kind_status=0
-            case "$kind" in
-              containers) inventory=$(docker --host unix:///var/run/docker.sock ps -aq --format '{{.Names}}') || kind_status=1 ;;
-              volumes) inventory=$(docker --host unix:///var/run/docker.sock volume ls -q) || kind_status=1 ;;
-              networks) inventory=$(docker --host unix:///var/run/docker.sock network ls -q) || kind_status=1 ;;
+          if resource_report=$(lifecycle_test_resource_inventory); then resource_rc=0; else resource_rc=$?; fi
+          while IFS= read -r line; do
+            key=${line%%=*}
+            value=${line#*=}
+            case "$key" in
+              TEST_CONTAINERS|TEST_VOLUMES|TEST_NETWORKS) record "$key" "$value" ;;
+              RESIDUAL_CONTAINERS|RESIDUAL_VOLUMES|RESIDUAL_NETWORKS) printf '%s\n' "$line" >> "$report" ;;
             esac
-            if (( kind_status == 0 )); then
-              match_status=0
-              printf '%s\n' "$inventory" | grep -Eq '^suanjie-(smoke|private)-[0-9a-f]{16}' || match_status=$?
-              if (( match_status == 0 )); then
-                printf 'RESIDUAL_%s=FOUND\n' "${kind^^}" >> "$report"
-                kind_status=1
-              elif (( match_status > 1 )); then
-                printf 'RESIDUAL_%s=UNKNOWN\n' "${kind^^}" >> "$report"
-                kind_status=1
-              fi
-            fi
-            case "$kind" in
-              containers) (( kind_status == 0 )) && record TEST_CONTAINERS PASS || { record TEST_CONTAINERS FAIL; inventory_status=1; } ;;
-              volumes) (( kind_status == 0 )) && record TEST_VOLUMES PASS || { record TEST_VOLUMES FAIL; inventory_status=1; } ;;
-              networks) (( kind_status == 0 )) && record TEST_NETWORKS PASS || { record TEST_NETWORKS FAIL; inventory_status=1; } ;;
-            esac
-          done
+          done <<< "$resource_report"
+          (( resource_rc == 0 )) || inventory_status=1
           if [[ ! -e $smoke_state && ! -L $smoke_state && ! -e $lifecycle_root && ! -L $lifecycle_root &&
                 ! -e $evidence/stage.out && ! -e $evidence/cleanup.out ]]; then
             record TEMPORARY_FILES PASS
@@ -162,8 +150,9 @@ jobs:
           fi
           if (( status == 0 )); then printf 'ACCEPTANCE=PASS\n' >> "$report"; else printf 'ACCEPTANCE=FAIL\n' >> "$report"; fi
           cat "$report"
-          sha256sum "$report" > "$RUNNER_TEMP/deploy-02c/report.sha256"
-          (cd "$RUNNER_TEMP/deploy-02c" && sha256sum --check report.sha256)
+          [[ ! -e $RUNNER_TEMP/deploy-02c/report.sha256 && ! -L $RUNNER_TEMP/deploy-02c/report.sha256 ]]
+          (cd "$RUNNER_TEMP/deploy-02c" && sha256sum report.txt > report.sha256)
+          verify_lifecycle_report_checksum "$report" "$RUNNER_TEMP/deploy-02c/report.sha256"
           exit "$status"
 
       - name: Verify report checksum
@@ -172,18 +161,29 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          source deploy/private/persistence-acceptance-helpers.sh
           evidence="$RUNNER_TEMP/deploy-02c"
           report="$evidence/report.txt"
+          checksum="$evidence/report.sha256"
           mkdir -m 700 -p "$evidence"
+          [[ ! -L $report && ! -L $checksum ]]
           if [[ ! -s $report ]]; then
-            printf 'IMAGE_IMPORT=NOT_RUN\nSMOKE_ACCEPTANCE=NOT_RUN\nPERSISTENCE_LIFECYCLE=NOT_RUN\nTEST_CONTAINERS=NOT_RUN\nTEST_NETWORKS=NOT_RUN\nTEST_VOLUMES=NOT_RUN\nTEMPORARY_FILES=NOT_RUN\nFINAL_RESOURCE_CLEANUP=NOT_RUN\nHOST_INSTALLATION_ROLLBACK=NOT_RUN\nACCEPTANCE=FAIL (workflow stopped before report initialization)\n' > "$report"
+            [[ ! -e $checksum && ! -L $checksum ]]
+            printf 'EVIDENCE_TYPE=SUPPLEMENTAL_DIAGNOSTIC\nIMAGE_IMPORT=NOT_RUN\nSMOKE_ACCEPTANCE=NOT_RUN\nPERSISTENCE_LIFECYCLE=NOT_RUN\nTEST_CONTAINERS=NOT_RUN\nTEST_NETWORKS=NOT_RUN\nTEST_VOLUMES=NOT_RUN\nTEMPORARY_FILES=NOT_RUN\nFINAL_RESOURCE_CLEANUP=NOT_RUN\nHOST_INSTALLATION_ROLLBACK=NOT_RUN\nACCEPTANCE=FAIL\n' > "$report"
             chmod 600 "$report"
-          elif ! grep -Eq '^ACCEPTANCE=(PASS|FAIL)$' "$report"; then
-            printf 'ACCEPTANCE=FAIL\n' >> "$report"
+            (cd "$evidence" && sha256sum report.txt > report.sha256)
+          else
+            chmod 600 "$report"
+            if [[ ! -e $checksum && ! -L $checksum ]]; then
+              if grep -Eq '^ACCEPTANCE=(PASS|FAIL)$' "$report"; then
+                echo 'complete report is missing its original checksum' >&2
+                exit 1
+              fi
+              printf 'EVIDENCE_TYPE=SUPPLEMENTAL_DIAGNOSTIC\nACCEPTANCE=FAIL\n' >> "$report"
+              (cd "$evidence" && sha256sum report.txt > report.sha256)
+            fi
           fi
-          chmod 600 "$report"
-          sha256sum "$report" > "$evidence/report.sha256"
-          (cd "$RUNNER_TEMP/deploy-02c" && sha256sum --check report.sha256)
+          verify_lifecycle_report_checksum "$report" "$checksum"
           grep -Fxq 'ACCEPTANCE=PASS' "$report"
 
       - name: Upload sanitized lifecycle evidence

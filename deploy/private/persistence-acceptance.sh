@@ -27,7 +27,7 @@ mkdir -m 700 -- "$root"
 cleanup_rc=0
 
 cleanup_state() {
-  local state=$1 envfile project containers volumes networks
+  local state=$1 envfile project
   [[ -e $state ]] || return 0
   [[ $state == "$root/"* && -d $state && ! -L $state ]] || { record 'LIFECYCLE_CLEANUP=REFUSED_PATH'; return 1; }
   envfile="$state/.env"
@@ -35,10 +35,7 @@ cleanup_state() {
   project=$(sed -n 's/^PRIVATE_PROJECT=//p' "$envfile")
   [[ $project =~ ^suanjie-private-[0-9a-f]{16}$ ]] || { record 'LIFECYCLE_CLEANUP=FAILED_PROJECT'; return 1; }
   docker_local compose --env-file "$envfile" -p "$project" -f "$here/compose.yml" down --volumes --remove-orphans || return 1
-  containers=$(docker_local ps -aq --filter "label=com.docker.compose.project=$project")
-  volumes=$(docker_local volume ls -q --filter "label=com.docker.compose.project=$project")
-  networks=$(docker_local network ls -q --filter "label=com.docker.compose.project=$project")
-  [[ -z $containers && -z $volumes && -z $networks ]] || return 1
+  lifecycle_project_resources_absent "$project" || { record 'LIFECYCLE_CLEANUP=FAILED_INVENTORY_OR_RESIDUE'; return 1; }
   rm -rf -- "$state"
   [[ ! -e $state ]] || return 1
   record "LIFECYCLE_CLEANUP=$project=PASS"
