@@ -19,9 +19,9 @@ import tempfile
 import time
 from urllib.parse import quote
 
-IMAGE = 'ghcr.io/ztt928999373-ops/suanjie-api@sha256:725d45a3fe8deb3155950a0935bc9873bf0439ef99a425be2dd5f13cbaa21ddf'
-REVISION = 'cd8937c602640fc31c0144994a73266c3d792782'
-CONFIG = 'sha256:a0cc42d43e45ee9ccf69bc12fad8e7c150df78867817dfc727e155e7b186f66a'
+IMAGE = 'ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c'
+REVISION = 'bc610398bc61fb5822399bd357ff8fb8488b9be6'
+CONFIG = 'sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5'
 MIN_FREE = 5 * 1024**3
 DIAGNOSTIC_BYTES = 64 * 1024
 DIAGNOSTIC_TIMEOUT = 15
@@ -33,7 +33,7 @@ OPTIONS = ('RegisterEnabled', 'PasswordRegisterEnabled', 'payment_setting.compli
 LICENSES = {
     'LICENSE': '8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef',
     'NOTICE': '528067fcdf4f9d7e3fdb489d02cbdd36a0efa63fc2eb1686340612c26beb9f33',
-    'THIRD-PARTY-LICENSES.md': '3848811f99c7b7ad802eea23775ccd262228c980f81eef64027f587689b0841d',
+    'THIRD-PARTY-LICENSES.md': '51dee3e01438f04ede88b0b3a7bf57e0f4d7affa9e1833766e338ba4c4657131',
 }
 PHASES = ('capacity', 'pull', 'identity', 'seed', 'licenses', 'startup', 'health', 'network',
           'policy', 'stopped_database', 'restart_persistence', 'final_database', 'cleanup')
@@ -137,8 +137,9 @@ class Acceptance:
             self.state = {'container': name, 'volume': name + '-data', 'owner': name}
             self.state_file.write_text(json.dumps(self.state))
             self.state_file.chmod(0o600)
-        self.report = {'image': IMAGE, 'image_revision': REVISION,
-                       'verifier_sha': env.get('GITHUB_SHA'), 'phases': {p: 'not_run' for p in PHASES}}
+        self.report = {'image': IMAGE, 'image_revision': REVISION, 'config_digest': CONFIG,
+                       'acceptance_tool_sha': env.get('GITHUB_SHA'),
+                       'phases': {p: 'not_run' for p in PHASES}}
         self.phase = 'capacity'
 
     def call(self, command, timeout=120, env=None):

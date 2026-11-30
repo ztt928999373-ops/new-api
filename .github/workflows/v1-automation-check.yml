@@ -17,6 +17,8 @@ jobs:
         with:
           persist-credentials: false
       - run: node --test .github/automation/manager.test.cjs .github/automation/upstream-monitor.test.cjs
+      - name: D2 隔离验收脚本离线回归（不连接 Docker）
+        run: python3 -m unittest discover -s .github/automation -p 'test_d2_container_acceptance.py' -v
   trusted-base-bootstrap:
     # Exercise the real workflow against the immutable old base, without secrets.
     permissions:
