@@ -1,0 +1,55 @@
+name: DEPLOY-01C helper checks
+
+on:
+  pull_request:
+    branches: [product/v1]
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'deploy/private/**'
+      - '.github/workflows/deploy-01c-helper-check.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-01c-helper-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  helper-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout pull request commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Require jq
+        shell: bash
+        run: |
+          command -v jq
+          jq --version
+
+      - name: Check Bash syntax
+        shell: bash
+        run: bash -n deploy/private/*.sh
+
+      - name: Run full helper and historical artifact tests
+        shell: bash
+        run: bash deploy/private/test-runner-acceptance-helpers.sh
+
+      - name: Run root smoke simulation
+        shell: bash
+        run: node deploy/private/test-smoke-root.mjs
+
+      - name: Run persistence cleanup tests
+        shell: bash
+        run: bash deploy/private/test-persistence-acceptance-cleanup.sh
+
+      - name: Run persistent log retention tests
+        shell: bash
+        run: bash deploy/private/test-log-retention.sh

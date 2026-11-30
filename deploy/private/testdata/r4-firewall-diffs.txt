@@ -1,0 +1,347 @@
+# Extracted from run 46236591658 / artifact 15299892665; report sha256 b4edd0aa699e8a05feb8c007c0a34dd64a65c5c839f7650211fa7dbcba4d4076
+# Historical report redacts network IDs and CIDRs; this fixture validates rendered rule structure only. Synthetic snapshots separately verify metadata ownership.
+NETWORK_PHASE_postinstall_TO_first-network-init_IPTABLES-V4=CHANGED
+BEGIN postinstall_TO_first-network-init_iptables-v4
+@@ -1,3 +1,7 @@
++*raw
++:PREROUTING ACCEPT [COUNTERS]
++:OUTPUT ACCEPT [COUNTERS]
++COMMIT
+ *filter
+ :INPUT ACCEPT [COUNTERS]
+ :FORWARD DROP [COUNTERS]
+@@ -11,12 +15,16 @@
+ [COUNTERS] -A FORWARD -j DOCKER-USER
+ [COUNTERS] -A FORWARD -j DOCKER-FORWARD
+ [COUNTERS] -A DOCKER ! -i docker0 -o docker0 -j DROP
++[COUNTERS] -A DOCKER ! -i br-c407415bf2c0 -o br-c407415bf2c0 -j DROP
+ [COUNTERS] -A DOCKER-BRIDGE -o docker0 -j DOCKER
++[COUNTERS] -A DOCKER-BRIDGE -o br-c407415bf2c0 -j DOCKER
+ [COUNTERS] -A DOCKER-CT -o docker0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
++[COUNTERS] -A DOCKER-CT -o br-c407415bf2c0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-CT
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-INTERNAL
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-BRIDGE
+ [COUNTERS] -A DOCKER-FORWARD -i docker0 -j ACCEPT
++[COUNTERS] -A DOCKER-FORWARD -i br-c407415bf2c0 -j ACCEPT
+ [COUNTERS] -A DOCKER-USER -j RETURN
+ COMMIT
+ *nat
+@@ -27,5 +35,6 @@
+ :DOCKER - [COUNTERS]
+ [COUNTERS] -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+ [COUNTERS] -A OUTPUT ! -d <IPV4>/8 -m addrtype --dst-type LOCAL -j DOCKER
++[COUNTERS] -A POSTROUTING -s <IPV4>/16 ! -o br-c407415bf2c0 -j MASQUERADE
+ [COUNTERS] -A POSTROUTING -s <IPV4>/16 ! -o docker0 -j MASQUERADE
+ COMMIT
+END
+NETWORK_PHASE_postinstall_TO_first-network-init_IPTABLES-V6=UNCHANGED
+NETWORK_PHASE_postinstall_TO_first-network-init_NFT=CHANGED
+BEGIN postinstall_TO_first-network-init_nft
+@@ -11,6 +11,7 @@
+ 
+ 	chain POSTROUTING {
+ 		type nat hook postrouting priority srcnat; policy accept;
++		ip saddr <IPV4>/16 oifname != "br-c407415bf2c0" counter packets COUNTER bytes COUNTER masquerade
+ 		ip saddr <IPV4>/16 oifname != "docker0" counter packets COUNTER bytes COUNTER masquerade
+ 	}
+ 
+@@ -23,6 +24,7 @@
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-INTERNAL
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-BRIDGE
+ 		iifname "docker0" counter packets COUNTER bytes COUNTER accept
++		iifname "br-c407415bf2c0" counter packets COUNTER bytes COUNTER accept
+ 	}
+ 
+ 	chain FORWARD {
+@@ -37,14 +39,17 @@
+ 
+ 	chain DOCKER {
+ 		iifname != "docker0" oifname "docker0" counter packets COUNTER bytes COUNTER drop
++		iifname != "br-c407415bf2c0" oifname "br-c407415bf2c0" counter packets COUNTER bytes COUNTER drop
+ 	}
+ 
+ 	chain DOCKER-BRIDGE {
+ 		oifname "docker0" counter packets COUNTER bytes COUNTER jump DOCKER
++		oifname "br-c407415bf2c0" counter packets COUNTER bytes COUNTER jump DOCKER
+ 	}
+ 
+ 	chain DOCKER-CT {
+ 		oifname "docker0" ct state related,established counter packets COUNTER bytes COUNTER accept
++		oifname "br-c407415bf2c0" ct state related,established counter packets COUNTER bytes COUNTER accept
+ 	}
+ 
+ 	chain DOCKER-INTERNAL {
+@@ -93,3 +98,8 @@
+ 	chain DOCKER-INTERNAL {
+ 	}
+ }
++table ip raw {
++	chain PREROUTING {
++		type filter hook prerouting priority raw; policy accept;
++	}
++}
+END
+NETWORK_PHASE_postinstall_TO_first-network-init_SYSCTLS=UNCHANGED
+NETWORK_PHASE_postinstall_TO_first-network-init_SERVICES=UNCHANGED
+NETWORK_PHASE_postinstall_TO_first-network-init_LISTENERS=UNCHANGED
+NETWORK_PHASE_postinstall_TO_first-network-init_TEST-CONTAINERS=UNCHANGED
+NETWORK_PHASE_postinstall_TO_first-network-init_TEST-NETWORKS=CHANGED
+NETWORK_TEST_RESOURCE_DIFF=@@ -0,0 +1 @@
+NETWORK_TEST_RESOURCE_DIFF=+<TEST_RESOURCE>
+NETWORK_PHASE_first-network-init_TO_pre-business_IPTABLES-V4=CHANGED
+BEGIN first-network-init_TO_pre-business_iptables-v4
+@@ -15,16 +15,12 @@
+ [COUNTERS] -A FORWARD -j DOCKER-USER
+ [COUNTERS] -A FORWARD -j DOCKER-FORWARD
+ [COUNTERS] -A DOCKER ! -i docker0 -o docker0 -j DROP
+-[COUNTERS] -A DOCKER ! -i br-c407415bf2c0 -o br-c407415bf2c0 -j DROP
+ [COUNTERS] -A DOCKER-BRIDGE -o docker0 -j DOCKER
+-[COUNTERS] -A DOCKER-BRIDGE -o br-c407415bf2c0 -j DOCKER
+ [COUNTERS] -A DOCKER-CT -o docker0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-[COUNTERS] -A DOCKER-CT -o br-c407415bf2c0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-CT
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-INTERNAL
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-BRIDGE
+ [COUNTERS] -A DOCKER-FORWARD -i docker0 -j ACCEPT
+-[COUNTERS] -A DOCKER-FORWARD -i br-c407415bf2c0 -j ACCEPT
+ [COUNTERS] -A DOCKER-USER -j RETURN
+ COMMIT
+ *nat
+@@ -35,6 +31,5 @@
+ :DOCKER - [COUNTERS]
+ [COUNTERS] -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+ [COUNTERS] -A OUTPUT ! -d <IPV4>/8 -m addrtype --dst-type LOCAL -j DOCKER
+-[COUNTERS] -A POSTROUTING -s <IPV4>/16 ! -o br-c407415bf2c0 -j MASQUERADE
+ [COUNTERS] -A POSTROUTING -s <IPV4>/16 ! -o docker0 -j MASQUERADE
+ COMMIT
+END
+NETWORK_PHASE_first-network-init_TO_pre-business_IPTABLES-V6=CHANGED
+BEGIN first-network-init_TO_pre-business_iptables-v6
+@@ -1,6 +1,6 @@
+ *filter
+ :INPUT ACCEPT [COUNTERS]
+-:FORWARD ACCEPT [COUNTERS]
++:FORWARD DROP [COUNTERS]
+ :OUTPUT ACCEPT [COUNTERS]
+ :DOCKER - [COUNTERS]
+ :DOCKER-BRIDGE - [COUNTERS]
+END
+NETWORK_PHASE_first-network-init_TO_pre-business_NFT=CHANGED
+BEGIN first-network-init_TO_pre-business_nft
+@@ -11,7 +11,6 @@
+ 
+ 	chain POSTROUTING {
+ 		type nat hook postrouting priority srcnat; policy accept;
+-		ip saddr <IPV4>/16 oifname != "br-c407415bf2c0" counter packets COUNTER bytes COUNTER masquerade
+ 		ip saddr <IPV4>/16 oifname != "docker0" counter packets COUNTER bytes COUNTER masquerade
+ 	}
+ 
+@@ -24,7 +23,6 @@
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-INTERNAL
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-BRIDGE
+ 		iifname "docker0" counter packets COUNTER bytes COUNTER accept
+-		iifname "br-c407415bf2c0" counter packets COUNTER bytes COUNTER accept
+ 	}
+ 
+ 	chain FORWARD {
+@@ -39,17 +37,14 @@
+ 
+ 	chain DOCKER {
+ 		iifname != "docker0" oifname "docker0" counter packets COUNTER bytes COUNTER drop
+-		iifname != "br-c407415bf2c0" oifname "br-c407415bf2c0" counter packets COUNTER bytes COUNTER drop
+ 	}
+ 
+ 	chain DOCKER-BRIDGE {
+ 		oifname "docker0" counter packets COUNTER bytes COUNTER jump DOCKER
+-		oifname "br-c407415bf2c0" counter packets COUNTER bytes COUNTER jump DOCKER
+ 	}
+ 
+ 	chain DOCKER-CT {
+ 		oifname "docker0" ct state related,established counter packets COUNTER bytes COUNTER accept
+-		oifname "br-c407415bf2c0" ct state related,established counter packets COUNTER bytes COUNTER accept
+ 	}
+ 
+ 	chain DOCKER-INTERNAL {
+@@ -77,7 +72,7 @@
+ 	}
+ 
+ 	chain FORWARD {
+-		type filter hook forward priority filter; policy accept;
++		type filter hook forward priority filter; policy drop;
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-USER
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-FORWARD
+ 	}
+END
+NETWORK_PHASE_first-network-init_TO_pre-business_SYSCTLS=CHANGED
+NETWORK_PHASE_SYSCTL_CHANGE=first-network-init->pre-business KEY=net.ipv6.conf.all.forwarding SCOPE=DOCKER_OR_TEST_NETWORK_EFFECT_UNATTRIBUTED BEFORE=0 AFTER=1
+NETWORK_PHASE_SYSCTL_CHANGE=first-network-init->pre-business KEY=net.ipv6.conf.default.forwarding SCOPE=DOCKER_OR_TEST_NETWORK_EFFECT_UNATTRIBUTED BEFORE=0 AFTER=1
+NETWORK_PHASE_first-network-init_TO_pre-business_SERVICES=UNCHANGED
+NETWORK_PHASE_first-network-init_TO_pre-business_LISTENERS=UNCHANGED
+NETWORK_PHASE_first-network-init_TO_pre-business_TEST-CONTAINERS=UNCHANGED
+NETWORK_PHASE_first-network-init_TO_pre-business_TEST-NETWORKS=CHANGED
+NETWORK_TEST_RESOURCE_DIFF=@@ -1 +0,0 @@
+NETWORK_TEST_RESOURCE_DIFF=-<TEST_RESOURCE>
+NETWORK_PHASE_before-ipv6-network_TO_ipv6-network-created_IPTABLES-V4=CHANGED
+BEGIN before-ipv6-network_TO_ipv6-network-created_iptables-v4
+@@ -21,6 +21,9 @@
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-INTERNAL
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-BRIDGE
+ [COUNTERS] -A DOCKER-FORWARD -i docker0 -j ACCEPT
++[COUNTERS] -A DOCKER-FORWARD -i br-1145bfd54216 -o br-1145bfd54216 -j ACCEPT
++[COUNTERS] -A DOCKER-INTERNAL ! -s <IPV4>/16 -o br-1145bfd54216 -j DROP
++[COUNTERS] -A DOCKER-INTERNAL ! -d <IPV4>/16 -i br-1145bfd54216 -j DROP
+ [COUNTERS] -A DOCKER-USER -j RETURN
+ COMMIT
+ *nat
+END
+NETWORK_PHASE_before-ipv6-network_TO_ipv6-network-created_IPTABLES-V6=CHANGED
+BEGIN before-ipv6-network_TO_ipv6-network-created_iptables-v6
+@@ -1,6 +1,6 @@
+ *filter
+ :INPUT ACCEPT [COUNTERS]
+-:FORWARD ACCEPT [COUNTERS]
++:FORWARD DROP [COUNTERS]
+ :OUTPUT ACCEPT [COUNTERS]
+ :DOCKER - [COUNTERS]
+ :DOCKER-BRIDGE - [COUNTERS]
+@@ -13,6 +13,9 @@
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-CT
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-INTERNAL
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-BRIDGE
++[COUNTERS] -A DOCKER-FORWARD -i br-1145bfd54216 -o br-1145bfd54216 -j ACCEPT
++[COUNTERS] -A DOCKER-INTERNAL ! -s <IPV6>/64 ! -i br-1145bfd54216 -o br-1145bfd54216 -j DROP
++[COUNTERS] -A DOCKER-INTERNAL ! -d <IPV6>/64 -i br-1145bfd54216 ! -o br-1145bfd54216 -j DROP
+ [COUNTERS] -A DOCKER-USER -j RETURN
+ COMMIT
+ *nat
+END
+NETWORK_PHASE_before-ipv6-network_TO_ipv6-network-created_NFT=CHANGED
+BEGIN before-ipv6-network_TO_ipv6-network-created_nft
+@@ -23,6 +23,7 @@
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-INTERNAL
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-BRIDGE
+ 		iifname "docker0" counter packets COUNTER bytes COUNTER accept
++		iifname "br-1145bfd54216" oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER accept
+ 	}
+ 
+ 	chain FORWARD {
+@@ -48,6 +49,8 @@
+ 	}
+ 
+ 	chain DOCKER-INTERNAL {
++		ip saddr != <IPV4>/16 oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop
++		ip daddr != <IPV4>/16 iifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop
+ 	}
+ }
+ table ip6 nat {
+@@ -69,10 +72,11 @@
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-CT
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-INTERNAL
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-BRIDGE
++		iifname "br-1145bfd54216" oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER accept
+ 	}
+ 
+ 	chain FORWARD {
+-		type filter hook forward priority filter; policy accept;
++		type filter hook forward priority filter; policy drop;
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-USER
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-FORWARD
+ 	}
+@@ -91,6 +95,8 @@
+ 	}
+ 
+ 	chain DOCKER-INTERNAL {
++		ip6 saddr != <IPV6>/64 iifname != "br-1145bfd54216" oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop
++		ip6 daddr != <IPV6>/64 iifname "br-1145bfd54216" oifname != "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop
+ 	}
+ }
+ table ip raw {
+END
+NETWORK_PHASE_before-ipv6-network_TO_ipv6-network-created_SYSCTLS=CHANGED
+NETWORK_PHASE_SYSCTL_CHANGE=before-ipv6-network->ipv6-network-created KEY=net.ipv6.conf.all.forwarding SCOPE=DOCKER_OR_TEST_NETWORK_EFFECT_UNATTRIBUTED BEFORE=0 AFTER=1
+NETWORK_PHASE_SYSCTL_CHANGE=before-ipv6-network->ipv6-network-created KEY=net.ipv6.conf.default.forwarding SCOPE=DOCKER_OR_TEST_NETWORK_EFFECT_UNATTRIBUTED BEFORE=0 AFTER=1
+NETWORK_PHASE_before-ipv6-network_TO_ipv6-network-created_SERVICES=UNCHANGED
+NETWORK_PHASE_before-ipv6-network_TO_ipv6-network-created_LISTENERS=UNCHANGED
+NETWORK_PHASE_before-ipv6-network_TO_ipv6-network-created_TEST-CONTAINERS=UNCHANGED
+NETWORK_PHASE_before-ipv6-network_TO_ipv6-network-created_TEST-NETWORKS=CHANGED
+NETWORK_TEST_RESOURCE_DIFF=@@ -0,0 +1 @@
+NETWORK_TEST_RESOURCE_DIFF=+<TEST_RESOURCE>
+NETWORK_PHASE_ipv6-network-created_TO_pre-business_IPTABLES-V4=CHANGED
+BEGIN ipv6-network-created_TO_pre-business_iptables-v4
+@@ -21,9 +21,6 @@
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-INTERNAL
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-BRIDGE
+ [COUNTERS] -A DOCKER-FORWARD -i docker0 -j ACCEPT
+-[COUNTERS] -A DOCKER-FORWARD -i br-1145bfd54216 -o br-1145bfd54216 -j ACCEPT
+-[COUNTERS] -A DOCKER-INTERNAL ! -s <IPV4>/16 -o br-1145bfd54216 -j DROP
+-[COUNTERS] -A DOCKER-INTERNAL ! -d <IPV4>/16 -i br-1145bfd54216 -j DROP
+ [COUNTERS] -A DOCKER-USER -j RETURN
+ COMMIT
+ *nat
+END
+NETWORK_PHASE_ipv6-network-created_TO_pre-business_IPTABLES-V6=CHANGED
+BEGIN ipv6-network-created_TO_pre-business_iptables-v6
+@@ -13,9 +13,6 @@
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-CT
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-INTERNAL
+ [COUNTERS] -A DOCKER-FORWARD -j DOCKER-BRIDGE
+-[COUNTERS] -A DOCKER-FORWARD -i br-1145bfd54216 -o br-1145bfd54216 -j ACCEPT
+-[COUNTERS] -A DOCKER-INTERNAL ! -s <IPV6>/64 ! -i br-1145bfd54216 -o br-1145bfd54216 -j DROP
+-[COUNTERS] -A DOCKER-INTERNAL ! -d <IPV6>/64 -i br-1145bfd54216 ! -o br-1145bfd54216 -j DROP
+ [COUNTERS] -A DOCKER-USER -j RETURN
+ COMMIT
+ *nat
+END
+NETWORK_PHASE_ipv6-network-created_TO_pre-business_NFT=CHANGED
+BEGIN ipv6-network-created_TO_pre-business_nft
+@@ -23,7 +23,6 @@
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-INTERNAL
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-BRIDGE
+ 		iifname "docker0" counter packets COUNTER bytes COUNTER accept
+-		iifname "br-1145bfd54216" oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER accept
+ 	}
+ 
+ 	chain FORWARD {
+@@ -49,8 +48,6 @@
+ 	}
+ 
+ 	chain DOCKER-INTERNAL {
+-		ip saddr != <IPV4>/16 oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop
+-		ip daddr != <IPV4>/16 iifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop
+ 	}
+ }
+ table ip6 nat {
+@@ -72,7 +69,6 @@
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-CT
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-INTERNAL
+ 		counter packets COUNTER bytes COUNTER jump DOCKER-BRIDGE
+-		iifname "br-1145bfd54216" oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER accept
+ 	}
+ 
+ 	chain FORWARD {
+@@ -95,8 +91,6 @@
+ 	}
+ 
+ 	chain DOCKER-INTERNAL {
+-		ip6 saddr != <IPV6>/64 iifname != "br-1145bfd54216" oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop
+-		ip6 daddr != <IPV6>/64 iifname "br-1145bfd54216" oifname != "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop
+ 	}
+ }
+ table ip raw {
+END
+NETWORK_PHASE_ipv6-network-created_TO_pre-business_SYSCTLS=UNCHANGED
+NETWORK_PHASE_ipv6-network-created_TO_pre-business_SERVICES=UNCHANGED
+NETWORK_PHASE_ipv6-network-created_TO_pre-business_LISTENERS=UNCHANGED
+NETWORK_PHASE_ipv6-network-created_TO_pre-business_TEST-CONTAINERS=UNCHANGED
+NETWORK_PHASE_ipv6-network-created_TO_pre-business_TEST-NETWORKS=CHANGED
+NETWORK_TEST_RESOURCE_DIFF=@@ -1 +0,0 @@
+NETWORK_TEST_RESOURCE_DIFF=-<TEST_RESOURCE>
+NETWORK_PHASE_pre-business_TO_after-cleanup_IPTABLES-V4=UNCHANGED
+NETWORK_PHASE_pre-business_TO_after-cleanup_IPTABLES-V6=UNCHANGED
+NETWORK_PHASE_pre-business_TO_after-cleanup_NFT=UNCHANGED
+NETWORK_PHASE_pre-business_TO_after-cleanup_SYSCTLS=UNCHANGED
+NETWORK_PHASE_pre-business_TO_after-cleanup_SERVICES=UNCHANGED
+NETWORK_PHASE_pre-business_TO_after-cleanup_LISTENERS=UNCHANGED
+NETWORK_PHASE_pre-business_TO_after-cleanup_TEST-CONTAINERS=UNCHANGED
+NETWORK_PHASE_pre-business_TO_after-cleanup_TEST-NETWORKS=UNCHANGED

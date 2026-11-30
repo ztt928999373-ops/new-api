@@ -1,0 +1,8 @@
+# Source: run 46338818533 / artifact 15341535036
+# report.txt SHA-256: a57d0885c57b763493d01ef77dfeb029e774d7d6178173426d17b18e4bc4c660
+# Report-redacted bridge/CIDR values are placeholders; this fixture verifies rule structure only.
+RULE|ip|nat|POSTROUTING|ip saddr <IPV4>/16 oifname != "br-<ID>" counter packets COUNTER bytes COUNTER masquerade
+RULE|ip|filter|DOCKER-FORWARD|iifname "br-<ID>" counter packets COUNTER bytes COUNTER accept
+RULE|ip|filter|DOCKER|iifname != "br-<ID>" oifname "br-<ID>" counter packets COUNTER bytes COUNTER drop
+RULE|ip|filter|DOCKER-BRIDGE|oifname "br-<ID>" counter packets COUNTER bytes COUNTER jump DOCKER
+RULE|ip|filter|DOCKER-CT|oifname "br-<ID>" ct state related,established counter packets COUNTER bytes COUNTER accept
