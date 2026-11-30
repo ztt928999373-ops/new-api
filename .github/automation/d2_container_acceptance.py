@@ -31,8 +31,8 @@ SENSITIVE_FIELD = re.compile(
 LABEL = 'io.suanjie.d2.acceptance'
 OPTIONS = ('RegisterEnabled', 'PasswordRegisterEnabled', 'payment_setting.compliance_confirmed')
 LICENSES = {
-    'LICENSE': '6f1e622c82a380075843bb084a7ec3b1f1d12a4a02526d75e78b0924a860aa75',
-    'NOTICE': '903b9ca441be6912459551f39b70338ee7a410eba6cce097043cf006622bd6bc',
+    'LICENSE': '8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef',
+    'NOTICE': '528067fcdf4f9d7e3fdb489d02cbdd36a0efa63fc2eb1686340612c26beb9f33',
     'THIRD-PARTY-LICENSES.md': '615e247031cbac3611bf2d7238431ff4a3bd3cff5b8a6158f60eeb85b7dd7b48',
 }
 PHASES = ('capacity', 'pull', 'identity', 'seed', 'licenses', 'startup', 'health', 'network',

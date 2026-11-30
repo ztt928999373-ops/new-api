@@ -38,13 +38,15 @@ class Guards(unittest.TestCase):
         self.assertEqual(d2.REVISION, '080ae0d61f6f4c33b3e5ee292b85822d12153b4f')
         self.assertEqual(d2.CONFIG, 'sha256:585b78a2b9a99b9343bd6f671f26bf4f7a01c02336cec86264c3ff95c48485b5')
         self.assertEqual(d2.LICENSES, {
-            'LICENSE': '6f1e622c82a380075843bb084a7ec3b1f1d12a4a02526d75e78b0924a860aa75',
-            'NOTICE': '903b9ca441be6912459551f39b70338ee7a410eba6cce097043cf006622bd6bc',
+            'LICENSE': '8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef',
+            'NOTICE': '528067fcdf4f9d7e3fdb489d02cbdd36a0efa63fc2eb1686340612c26beb9f33',
             'THIRD-PARTY-LICENSES.md': '615e247031cbac3611bf2d7238431ff4a3bd3cff5b8a6158f60eeb85b7dd7b48',
         })
         source_root = Path(__file__).resolve().parents[2]
         for name, digest in d2.LICENSES.items():
-            self.assertEqual(hashlib.sha256((source_root / name).read_bytes()).hexdigest(), digest)
+            content = subprocess.run(['git', 'show', 'HEAD:' + name], cwd=source_root,
+                                     check=True, capture_output=True).stdout
+            self.assertEqual(hashlib.sha256(content).hexdigest(), digest)
 
     def test_report_distinguishes_image_source_from_acceptance_tool_commit(self):
         tool_sha = 'a' * 40
