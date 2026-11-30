@@ -1,0 +1,19 @@
+# Extracted from run 46344291620 / artifact 15343238118.
+# report.txt SHA-256: 4a07b1154c4214bf3837a864fddfc40630efd87ac2349eb7d5b1041d21d2ab4e
+# Report-redacted bridge and CIDR placeholders preserve rule structure, not network identity.
+IPTABLES_V4_ADD|[COUNTERS] -A DOCKER-FORWARD -i br-<ID> -o br-<ID> -j ACCEPT
+IPTABLES_V4_ADD|[COUNTERS] -A DOCKER-INTERNAL ! -s <IPV4>/16 -o br-<ID> -j DROP
+IPTABLES_V4_ADD|[COUNTERS] -A DOCKER-INTERNAL ! -d <IPV4>/16 -i br-<ID> -j DROP
+IPTABLES_V6_POLICY_REMOVE|:FORWARD ACCEPT [COUNTERS]
+IPTABLES_V6_POLICY_ADD|:FORWARD DROP [COUNTERS]
+IPTABLES_V6_ADD|[COUNTERS] -A DOCKER-FORWARD -i br-<ID> -o br-<ID> -j ACCEPT
+IPTABLES_V6_ADD|[COUNTERS] -A DOCKER-INTERNAL ! -s <IPV6>/64 ! -i br-<ID> -o br-<ID> -j DROP
+IPTABLES_V6_ADD|[COUNTERS] -A DOCKER-INTERNAL ! -d <IPV6>/64 -i br-<ID> ! -o br-<ID> -j DROP
+NFT_ADD|RULE|ip|filter|DOCKER-FORWARD|iifname "br-<ID>" oifname "br-<ID>" counter packets COUNTER bytes COUNTER accept
+NFT_ADD|RULE|ip|filter|DOCKER-INTERNAL|ip saddr != <IPV4>/16 oifname "br-<ID>" counter packets COUNTER bytes COUNTER drop
+NFT_ADD|RULE|ip|filter|DOCKER-INTERNAL|ip daddr != <IPV4>/16 iifname "br-<ID>" counter packets COUNTER bytes COUNTER drop
+NFT_ADD|RULE|ip6|filter|DOCKER-FORWARD|iifname "br-<ID>" oifname "br-<ID>" counter packets COUNTER bytes COUNTER accept
+NFT_ADD|RULE|ip6|filter|DOCKER-INTERNAL|ip6 saddr != <IPV6>/64 iifname != "br-<ID>" oifname "br-<ID>" counter packets COUNTER bytes COUNTER drop
+NFT_ADD|RULE|ip6|filter|DOCKER-INTERNAL|ip6 daddr != <IPV6>/64 iifname "br-<ID>" oifname != "br-<ID>" counter packets COUNTER bytes COUNTER drop
+NFT_POLICY_REMOVE|POLICY|ip6|filter|FORWARD|filter|forward|filter|accept
+NFT_POLICY_ADD|POLICY|ip6|filter|FORWARD|filter|forward|filter|drop

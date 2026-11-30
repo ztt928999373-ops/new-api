@@ -87,7 +87,10 @@ created_apt_keyring=0
 created_deploy_user=0
 tests_complete=0
 cleanup_rc=0
-network_review_reported=0
+pre_build_global_initialization=NOT_RUN
+transient_network_review=NOT_RUN
+business_network_cleanup=NOT_RUN
+business_lifecycle_started=0
 mock_container=
 mock_network=
 ipv6_container=
@@ -143,7 +146,7 @@ cleanup_docker_resource() {
   fi
 }
 cleanup() {
-  local rc=$?
+  local rc=$? transient_rc=0
   set +e
   record 'HOST_INSTALLATION_ROLLBACK=NOT_RUN (runner disposal is not package rollback)'
   [[ -z ${mock_container:-} ]] || cleanup_docker_resource container "$mock_container" mock_container_created || cleanup_rc=1
@@ -164,31 +167,45 @@ cleanup() {
     snapshot_services "$raw/services.after" || cleanup_rc=1
     snapshot_listeners "$raw/listeners.after" || cleanup_rc=1
     if [[ -f $raw/network-postinstall/.complete && -f $raw/network-first-network-init/.complete && -f $raw/network-pre-business/.complete ]]; then
-      network_review_reported=1
       snapshot_network_state after-cleanup || cleanup_rc=1
-      review_docker_global_initialization postinstall pre-business || cleanup_rc=1
-      compare_network_state postinstall first-network-init 1 || cleanup_rc=1
-      compare_network_state first-network-init before-ipv6-network 1 || cleanup_rc=1
-      compare_network_state before-ipv6-network ipv6-network-created 1 || cleanup_rc=1
-      compare_network_state ipv6-network-created pre-business 1 || cleanup_rc=1
-      if compare_network_state pre-business after-cleanup && verify_business_resources_clean; then
-        record 'BUSINESS_NETWORK_CLEANUP=PASS'
+      if review_docker_global_initialization postinstall pre-business; then
+        record 'POST_BUILD_GLOBAL_INITIALIZATION=PASS'
       else
-        record 'BUSINESS_NETWORK_CLEANUP=FAIL_OR_UNKNOWN'
+        record 'POST_BUILD_GLOBAL_INITIALIZATION=FAIL'
+        cleanup_rc=1
+      fi
+      compare_network_state postinstall first-network-init 1 || transient_rc=1
+      compare_network_state first-network-init before-ipv6-network 1 || transient_rc=1
+      compare_network_state before-ipv6-network ipv6-network-created 1 || transient_rc=1
+      compare_network_state ipv6-network-created pre-business 1 || transient_rc=1
+      if (( transient_rc == 0 )); then transient_network_review=PASS; else transient_network_review=FAIL; cleanup_rc=1; fi
+      if compare_network_state pre-business after-cleanup && verify_business_resources_clean; then
+        business_network_cleanup=PASS
+      else
+        business_network_cleanup=FAIL_OR_UNKNOWN
         cleanup_rc=1
       fi
     else
-      network_review_reported=1
-      record 'DOCKER_GLOBAL_INITIALIZATION_REVIEW=UNKNOWN (required snapshots incomplete)'
-      record 'BUSINESS_NETWORK_CLEANUP=UNKNOWN (required snapshots incomplete)'
+      [[ $pre_build_global_initialization != NOT_RUN ]] || pre_build_global_initialization=UNKNOWN
+      [[ $transient_network_review != NOT_RUN ]] || transient_network_review=UNKNOWN
+      if (( business_lifecycle_started == 1 )); then business_network_cleanup=UNKNOWN; fi
       cleanup_rc=1
     fi
   elif [[ -f $raw/iptables-v4.before ]]; then
     record 'POSTINSTALL_FIREWALL_BASELINE=NOT_CAPTURED'
   fi
-  if (( network_review_reported == 0 )); then
-    record 'DOCKER_GLOBAL_INITIALIZATION_REVIEW=UNKNOWN (required snapshots incomplete)'
-    record 'BUSINESS_NETWORK_CLEANUP=UNKNOWN (required snapshots incomplete)'
+  [[ $pre_build_global_initialization != NOT_RUN ]] || pre_build_global_initialization=UNKNOWN
+  [[ $transient_network_review != NOT_RUN ]] || transient_network_review=UNKNOWN
+  if (( business_lifecycle_started == 1 )) && [[ $business_network_cleanup == NOT_RUN ]]; then
+    business_network_cleanup=UNKNOWN
+    cleanup_rc=1
+  fi
+  record "PRE_BUILD_GLOBAL_INITIALIZATION=$pre_build_global_initialization"
+  record "TRANSIENT_NETWORK_REVIEW=$transient_network_review"
+  record "BUSINESS_NETWORK_CLEANUP=$business_network_cleanup"
+  if (( business_lifecycle_started == 1 )); then record 'BUSINESS_ACCEPTANCE=STARTED'; else record 'BUSINESS_ACCEPTANCE=NOT_RUN'; fi
+  if [[ $pre_build_global_initialization == FAIL || $transient_network_review == FAIL ||
+        $pre_build_global_initialization == UNKNOWN || $transient_network_review == UNKNOWN ]]; then
     cleanup_rc=1
   fi
   if (( cleanup_rc == 0 )); then record 'CLEANUP=PASS'; else record 'CLEANUP=FAIL'; fi
@@ -501,12 +518,23 @@ if compare_network_state postinstall first-network-init 1; then record 'NETWORK_
 if compare_network_state first-network-init before-ipv6-network 1; then record 'NETWORK_REVIEW_IPV4_NETWORK_CLEANUP=PASS'; else record 'NETWORK_REVIEW_IPV4_NETWORK_CLEANUP=FAIL'; network_review_rc=1; fi
 if compare_network_state before-ipv6-network ipv6-network-created 1; then record 'NETWORK_REVIEW_IPV6_NETWORK_CREATE=PASS'; else record 'NETWORK_REVIEW_IPV6_NETWORK_CREATE=FAIL'; network_review_rc=1; fi
 if compare_network_state ipv6-network-created pre-build-network-cleanup 1; then record 'NETWORK_REVIEW_IPV6_NETWORK_CLEANUP=PASS'; else record 'NETWORK_REVIEW_IPV6_NETWORK_CLEANUP=FAIL'; network_review_rc=1; fi
+if (( network_review_rc == 0 )); then
+  pre_build_global_initialization=PASS
+  transient_network_review=PASS
+else
+  if grep -qx 'NETWORK_REVIEW_GLOBAL_INITIALIZATION=PASS' "$report"; then pre_build_global_initialization=PASS; else pre_build_global_initialization=FAIL; fi
+  transient_network_review=FAIL
+fi
 (( network_review_rc == 0 )) || fail 'One or more pre-build Docker network reviews failed; see per-stage results above.'
 
 bash "$here/manage.sh" build
 snapshot_network_state pre-business
-review_docker_global_initialization postinstall pre-business || fail 'Post-build Docker network state differs from the reviewed baseline.'
-network_review_reported=1
+if review_docker_global_initialization postinstall pre-business; then
+  record 'POST_BUILD_GLOBAL_INITIALIZATION=PASS'
+else
+  record 'POST_BUILD_GLOBAL_INITIALIZATION=FAIL'
+  fail 'Post-build Docker network state differs from the reviewed baseline.'
+fi
 
 if id deploy-acceptance >/dev/null 2>&1; then fail 'Unexpected pre-existing deploy-acceptance account.'; fi
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin deploy-acceptance
@@ -517,6 +545,7 @@ fi
 record 'UNPRIVILEGED_DOCKER_SOCKET_DENIED=PASS'
 
 state="$RUNNER_TEMP/deploy-01c/smoke-state"
+business_lifecycle_started=1
 bash "$here/manage.sh" smoke "$state" "$pg_image"
 [[ -f $state/.env && ! -L $state/.env ]] || fail 'Expected only the generated smoke state file for cleanup.'
 rm -f -- "$state/.env"

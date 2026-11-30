@@ -276,7 +276,7 @@ nft_transient_state_delta_allowed() {
         "RULE|ip|filter|DOCKER-FORWARD|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
         "RULE|ip|filter|DOCKER-INTERNAL|ip saddr != $ipv4 oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
         "RULE|ip|filter|DOCKER-INTERNAL|ip daddr != $ipv4 iifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
-        "RULE|ip6|nat|DOCKER|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
+        "RULE|ip6|filter|DOCKER-FORWARD|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
         "RULE|ip6|filter|DOCKER-INTERNAL|ip6 saddr != $ipv6 iifname != \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
         "RULE|ip6|filter|DOCKER-INTERNAL|ip6 daddr != $ipv6 iifname \"$bridge\" oifname != \"$bridge\" counter packets COUNTER bytes COUNTER drop" >> "$expected_add" || return 1
     else
@@ -284,7 +284,7 @@ nft_transient_state_delta_allowed() {
         "RULE|ip|filter|DOCKER-FORWARD|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
         "RULE|ip|filter|DOCKER-INTERNAL|ip saddr != $ipv4 oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
         "RULE|ip|filter|DOCKER-INTERNAL|ip daddr != $ipv4 iifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
-        "RULE|ip6|nat|DOCKER|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
+        "RULE|ip6|filter|DOCKER-FORWARD|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
         "RULE|ip6|filter|DOCKER-INTERNAL|ip6 saddr != $ipv6 iifname != \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
         "RULE|ip6|filter|DOCKER-INTERNAL|ip6 daddr != $ipv6 iifname \"$bridge\" oifname != \"$bridge\" counter packets COUNTER bytes COUNTER drop" >> "$expected_remove" || return 1
     fi

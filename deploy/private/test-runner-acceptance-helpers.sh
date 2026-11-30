@@ -355,11 +355,11 @@ write_structured_nft_fixture() {
       printf '  ip saddr != %s oifname "%s" counter packets 29 bytes 5120 drop\n' "$ipv4" "$bridge"
       printf '  ip daddr != %s iifname "%s" counter packets 31 bytes 6144 drop\n' "$ipv4" "$bridge"
     fi
-    printf ' }\n}\ntable ip6 nat {\n chain DOCKER {\n'
+    printf ' }\n}\ntable ip6 nat {\n chain DOCKER {\n }\n}\ntable ip6 filter {\n chain DOCKER-FORWARD {\n'
     if [[ $include_network == ipv6 ]]; then
       printf '  iifname "%s" oifname "%s" counter packets 37 bytes 7168 accept\n' "$bridge" "$bridge"
     fi
-    printf ' }\n}\ntable ip6 filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy %s;\n }\n chain DOCKER-INTERNAL {\n' "$policy"
+    printf ' }\n chain FORWARD {\n  type filter hook forward priority filter; policy %s;\n }\n chain DOCKER-INTERNAL {\n' "$policy"
     if [[ $include_network == ipv6 ]]; then
       printf '  ip6 saddr != %s iifname != "%s" oifname "%s" counter packets 41 bytes 8192 drop\n' "$ipv6" "$bridge" "$bridge"
       printf '  ip6 daddr != %s iifname "%s" oifname != "%s" counter packets 43 bytes 9216 drop\n' "$ipv6" "$bridge" "$bridge"
@@ -412,6 +412,7 @@ cp "$raw/network-pre-business/sysctls" "$tmp/pre-business.sysctls"
 cp -a "$raw/network-pre-business" "$raw/network-before-ipv6-network"
 printf 'before-ipv6-network\n' > "$raw/network-before-ipv6-network/.complete"
 sed -i 's/net.ipv6.conf.all.forwarding=1/net.ipv6.conf.all.forwarding=0/; s/net.ipv6.conf.default.forwarding=1/net.ipv6.conf.default.forwarding=0/' "$raw/network-before-ipv6-network/sysctls"
+sed -i 's/:FORWARD DROP \[COUNTERS\]/:FORWARD ACCEPT [COUNTERS]/' "$raw/network-before-ipv6-network/iptables-v6"
 write_structured_nft_fixture "$raw/network-before-ipv6-network/nft" accept 0 br-1145bfd54216 172.18.0.0/16 fd42:1c::/64
 compare_network_state first-network-init before-ipv6-network 1 >/dev/null
 cp -a "$raw/network-before-ipv6-network" "$raw/network-ipv6-network-created"
@@ -420,6 +421,7 @@ sed -i 's/net.ipv6.conf.all.forwarding=0/net.ipv6.conf.all.forwarding=1/; s/net.
 printf 'deploy-01c-mock-1\n' > "$raw/network-ipv6-network-created/test-networks"
 printf '1145bfd54216%052d\tdeploy-01c-mock-1-ipv6\tbridge\tbr-1145bfd54216\t172.18.0.0/16\tfd42:1c::/64\n' 0 > "$raw/network-ipv6-network-created/test-network-details"
 write_structured_nft_fixture "$raw/network-ipv6-network-created/nft" drop ipv6 br-1145bfd54216 172.18.0.0/16 fd42:1c::/64
+sed -i 's/:FORWARD ACCEPT \[COUNTERS\]/:FORWARD DROP [COUNTERS]/' "$raw/network-ipv6-network-created/iptables-v6"
 network_transition_context before-ipv6-network ipv6-network-created "$tmp/direct-context" "$raw"
 grep -q '^ADD' "$tmp/direct-context"
 if MOCK_SORT_FAIL=1 network_transition_context before-ipv6-network ipv6-network-created "$tmp/sort-failed-context" "$raw"; then
@@ -445,8 +447,10 @@ fi
 cp "$raw/network-pre-business/nft" "$raw/network-after-cleanup/nft"
 printf '%s\n' '[COUNTERS] -A DOCKER-FORWARD -i br-1145bfd54216 -o br-1145bfd54216 -j ACCEPT' >> "$raw/network-ipv6-network-created/iptables-v4"
 printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -s 172.18.0.0/16 -o br-1145bfd54216 -j DROP' >> "$raw/network-ipv6-network-created/iptables-v4"
+printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -d 172.18.0.0/16 -i br-1145bfd54216 -j DROP' >> "$raw/network-ipv6-network-created/iptables-v4"
 printf '%s\n' '[COUNTERS] -A DOCKER-FORWARD -i br-1145bfd54216 -o br-1145bfd54216 -j ACCEPT' >> "$raw/network-ipv6-network-created/iptables-v6"
 printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -s fd42:1c::/64 ! -i br-1145bfd54216 -o br-1145bfd54216 -j DROP' >> "$raw/network-ipv6-network-created/iptables-v6"
+printf '%s\n' '[COUNTERS] -A DOCKER-INTERNAL ! -d fd42:1c::/64 -i br-1145bfd54216 ! -o br-1145bfd54216 -j DROP' >> "$raw/network-ipv6-network-created/iptables-v6"
 printf '%s\n' '        iifname "br-1145bfd54216" oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER accept' >> "$raw/network-ipv6-network-created/nft"
 printf '%s\n' \
   '        ip saddr != 172.18.0.0/16 oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop' \
@@ -454,6 +458,38 @@ printf '%s\n' \
   '        ip6 saddr != fd42:1c::/64 iifname != "br-1145bfd54216" oifname "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop' \
   '        ip6 daddr != fd42:1c::/64 iifname "br-1145bfd54216" oifname != "br-1145bfd54216" counter packets COUNTER bytes COUNTER drop' >> "$raw/network-ipv6-network-created/nft"
 compare_network_state before-ipv6-network ipv6-network-created 1 >/dev/null
+test_case=r9-real-ipv6-rule-structure-replay
+r9_fixture="$here/testdata/r9-ipv6-network-rules.txt"
+sed -E 's/<IPV4>\/16/172.18.0.0\/16/g; s/<IPV6>\/64/fd42:1c::\/64/g; s/br-<ID>/br-1145bfd54216/g' "$r9_fixture" > "$tmp/r9-expanded-fixture"
+for family in iptables-v4 iptables-v6; do
+  if [[ $family == iptables-v4 ]]; then fixture_key=IPTABLES_V4_ADD; else fixture_key=IPTABLES_V6_ADD; fi
+  awk -F '|' -v key="$fixture_key" '$1 == key {sub(/^[^|]*\|/, ""); print}' "$tmp/r9-expanded-fixture" | sort > "$tmp/r9-$family-expected-add"
+  grep '^+' "$raw/$family.before-ipv6-network-to-ipv6-network-created.diff" | grep -v '^+++' | grep -v '^+:FORWARD ' | cut -c2- | sort > "$tmp/r9-$family-actual-add"
+  cmp -s "$tmp/r9-$family-expected-add" "$tmp/r9-$family-actual-add" || { diff -u "$tmp/r9-$family-expected-add" "$tmp/r9-$family-actual-add"; exit 1; }
+done
+grep '^IPTABLES_V6_POLICY_ADD|' "$tmp/r9-expanded-fixture" | sed 's/^IPTABLES_V6_POLICY_ADD|//' > "$tmp/r9-iptables-v6-policy-expected-add"
+grep '^IPTABLES_V6_POLICY_REMOVE|' "$tmp/r9-expanded-fixture" | sed 's/^IPTABLES_V6_POLICY_REMOVE|//' > "$tmp/r9-iptables-v6-policy-expected-remove"
+grep '^+' "$raw/iptables-v6.before-ipv6-network-to-ipv6-network-created.diff" | grep -v '^+++' | grep '^+:FORWARD ' | cut -c2- > "$tmp/r9-iptables-v6-policy-actual-add"
+grep '^-' "$raw/iptables-v6.before-ipv6-network-to-ipv6-network-created.diff" | grep -v '^---' | grep '^-:FORWARD ' | cut -c2- > "$tmp/r9-iptables-v6-policy-actual-remove"
+cmp -s "$tmp/r9-iptables-v6-policy-expected-add" "$tmp/r9-iptables-v6-policy-actual-add" || exit 1
+cmp -s "$tmp/r9-iptables-v6-policy-expected-remove" "$tmp/r9-iptables-v6-policy-actual-remove" || exit 1
+for family in iptables-v4 iptables-v6; do
+  if [[ $family == iptables-v4 ]]; then fixture_key=IPTABLES_V4_ADD; else fixture_key=IPTABLES_V6_ADD; fi
+  awk -F '|' -v key="$fixture_key" '$1 == key {sub(/^[^|]*\|/, ""); print}' "$tmp/r9-expanded-fixture" | sort > "$tmp/r9-$family-expected-remove"
+done
+grep '^NFT_ADD|' "$tmp/r9-expanded-fixture" | sed 's/^NFT_ADD|//' | sort > "$tmp/r9-nft-expected-add"
+normalize_firewall nft "$raw/network-before-ipv6-network/nft" "$tmp/r9-nft-before.normalized" || exit 1
+normalize_firewall nft "$raw/network-ipv6-network-created/nft" "$tmp/r9-nft-created.normalized" || exit 1
+nft_state_records "$tmp/r9-nft-before.normalized" | sort > "$tmp/r9-nft-before.records" || exit 1
+nft_state_records "$tmp/r9-nft-created.normalized" | sort > "$tmp/r9-nft-created.records" || exit 1
+comm -13 "$tmp/r9-nft-before.records" "$tmp/r9-nft-created.records" | grep '^RULE|' | sort > "$tmp/r9-nft-actual-add" || exit 1
+cmp -s "$tmp/r9-nft-expected-add" "$tmp/r9-nft-actual-add" || { diff -u "$tmp/r9-nft-expected-add" "$tmp/r9-nft-actual-add"; exit 1; }
+grep '^NFT_POLICY_REMOVE|' "$tmp/r9-expanded-fixture" | sed 's/^NFT_POLICY_REMOVE|//' > "$tmp/r9-nft-expected-policy-remove"
+grep '^NFT_POLICY_ADD|' "$tmp/r9-expanded-fixture" | sed 's/^NFT_POLICY_ADD|//' > "$tmp/r9-nft-expected-policy-add"
+comm -23 "$tmp/r9-nft-before.records" "$tmp/r9-nft-created.records" | grep '^POLICY|ip6|filter|FORWARD|' > "$tmp/r9-nft-actual-policy-remove"
+comm -13 "$tmp/r9-nft-before.records" "$tmp/r9-nft-created.records" | grep '^POLICY|ip6|filter|FORWARD|' > "$tmp/r9-nft-actual-policy-add"
+cmp -s "$tmp/r9-nft-expected-policy-remove" "$tmp/r9-nft-actual-policy-remove" || exit 1
+cmp -s "$tmp/r9-nft-expected-policy-add" "$tmp/r9-nft-actual-policy-add" || exit 1
 structured_context="$raw/before-ipv6-network-to-ipv6-network-created.network-context"
 structured_after="$tmp/structured-nft-after"
 cp "$raw/network-ipv6-network-created/nft" "$structured_after"
@@ -462,9 +498,14 @@ if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tm
   echo 'structured nftables comparison accepted a rule attached to the wrong bridge' >&2
   exit 1
 fi
-sed 's/table ip6 nat/table ip6 filter/' "$structured_after" > "$tmp/wrong-table.nft"
+sed 's/^table ip6 filter {/table ip6 nat {/' "$structured_after" > "$tmp/wrong-table.nft"
 if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-table.nft" "$structured_context" before-ipv6-network >/dev/null; then
   echo 'structured nftables comparison accepted a rule in the wrong table' >&2
+  exit 1
+fi
+sed 's/chain DOCKER-FORWARD {/chain DOCKER-OTHER {/' "$structured_after" > "$tmp/wrong-chain.nft"
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-chain.nft" "$structured_context" before-ipv6-network >/dev/null; then
+  echo 'structured nftables comparison accepted a rule in the wrong chain' >&2
   exit 1
 fi
 sed 's/policy drop;/policy reject;/' "$structured_after" > "$tmp/wrong-policy.nft"
@@ -483,6 +524,12 @@ if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tm
   exit 1
 fi
 compare_network_state ipv6-network-created pre-business 1 >/dev/null
+for family in iptables-v4 iptables-v6; do
+  grep '^-' "$raw/$family.ipv6-network-created-to-pre-business.diff" | grep -v '^---' | cut -c2- | sort > "$tmp/r9-$family-actual-remove"
+  cmp -s "$tmp/r9-$family-expected-remove" "$tmp/r9-$family-actual-remove" || { diff -u "$tmp/r9-$family-expected-remove" "$tmp/r9-$family-actual-remove"; exit 1; }
+done
+comm -23 "$tmp/r9-nft-created.records" "$tmp/r9-nft-before.records" | grep '^RULE|' | sort > "$tmp/r9-nft-actual-remove"
+cmp -s "$tmp/r9-nft-expected-add" "$tmp/r9-nft-actual-remove" || { diff -u "$tmp/r9-nft-expected-add" "$tmp/r9-nft-actual-remove"; exit 1; }
 compare_network_state pre-business after-cleanup
 verify_business_resources_clean
 
@@ -636,5 +683,5 @@ grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_IPTABLES-V6=UNCHANGED$' "$
 grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_NFT=UNCHANGED$' "$fixture"
 grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_SYSCTLS=UNCHANGED$' "$fixture"
 grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_TEST-NETWORKS=UNCHANGED$' "$fixture"
-echo 'R4_R8_FIREWALL_ARTIFACT_REPLAY=PASS R4_initial_raw_table R8_deferred_global_initialization IPv4 IPv6 nftables strict_cleanup negative_rules'
+echo 'R4_R8_R9_FIREWALL_ARTIFACT_REPLAY=PASS R4_initial_raw_table R8_deferred_global_initialization R9_IPv6_DOCKER-FORWARD add_remove policy_and_rule_rejections strict_cleanup'
 echo "RUNNER_ACCEPTANCE_HELPERS=PASS JQ_CASES=$jq_cases MOCK_JSON_CASES=$mock_json_cases"
