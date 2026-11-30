@@ -1,0 +1,210 @@
+name: DEPLOY-02C fixed image PostgreSQL lifecycle acceptance
+run-name: DEPLOY-02C lifecycle ${{ github.sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_main_sha:
+        description: Exact product/v1 SHA reviewed and approved for this one run
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: deploy-02c-lifecycle-acceptance
+  cancel-in-progress: false
+jobs:
+  lifecycle:
+    if: github.repository == 'ztt928999373-ops/new-api' && github.ref == 'refs/heads/product/v1' && github.actor == 'ztt928999373-ops' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      EXPECTED_SOURCE_SHA: bc610398bc61fb5822399bd357ff8fb8488b9be6
+      EXPECTED_MANIFEST_DIGEST: sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c
+      EXPECTED_CONFIG_DIGEST: sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5
+      POSTGRES_IMAGE: docker.io/library/postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
+    steps:
+      - name: Checkout exact reviewed mainline commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify owner authorization and immutable targets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWED_MAIN_SHA: ${{ inputs.reviewed_main_sha }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'ztt928999373-ops/new-api' ]]
+          [[ "$GITHUB_REF" == 'refs/heads/product/v1' ]]
+          [[ "$GITHUB_ACTOR" == 'ztt928999373-ops' ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$REVIEWED_MAIN_SHA" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(gh api repos/ztt928999373-ops/new-api/git/ref/heads/product/v1 --jq '.object.sha')" == "$GITHUB_SHA" ]]
+          grep -Fqx "    image: ghcr.io/ztt928999373-ops/suanjie-api@$EXPECTED_MANIFEST_DIGEST" deploy/private/compose.yml
+          grep -Fqx "readonly expected_revision=$EXPECTED_SOURCE_SHA" deploy/private/persistence-acceptance.sh
+          [[ "$EXPECTED_CONFIG_DIGEST" == 'sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5' ]]
+
+      - name: Verify Docker and jq are available on hosted runner
+        id: runner
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$(uname -s):$(uname -m)" == Linux:x86_64 ]]
+          docker version
+          docker compose version
+          jq --version
+
+      - name: Verify image and run synthetic PostgreSQL lifecycle acceptance
+        id: acceptance
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          source deploy/private/persistence-acceptance-helpers.sh
+          docker_local() { docker --host unix:///var/run/docker.sock "$@"; }
+          evidence="$RUNNER_TEMP/deploy-02c"
+          report="$evidence/report.txt"
+          smoke_state="$evidence/smoke-state"
+          lifecycle_root="$RUNNER_TEMP/deploy-01c/lifecycle"
+          mkdir -m 700 -p "$evidence" "$RUNNER_TEMP/deploy-01c"
+          : > "$report"
+          chmod 600 "$report"
+          status=0
+          printf 'IMAGE_IMPORT=NOT_RUN\nSMOKE_ACCEPTANCE=NOT_RUN\nPERSISTENCE_LIFECYCLE=NOT_RUN\nTEST_CONTAINERS=NOT_RUN\nTEST_NETWORKS=NOT_RUN\nTEST_VOLUMES=NOT_RUN\nTEMPORARY_FILES=NOT_RUN\nFINAL_RESOURCE_CLEANUP=NOT_RUN\nHOST_INSTALLATION_ROLLBACK=NOT_RUN\n' >> "$report"
+
+          record() {
+            local key=$1 value=$2
+            sed -i "s/^${key}=.*/${key}=${value}/" "$report"
+          }
+
+          run_stage() {
+            local key=$1; shift
+            local output="$evidence/stage.out" rc
+            set +e
+            "$@" > "$output" 2>&1
+            rc=$?
+            set -e
+            if [[ -f $output ]]; then
+              sed -E \
+                -e 's#suanjie-(smoke|private)-[0-9a-f]{16}#suanjie-\1-[redacted]#g' \
+                -e 's#Backup complete: .* (contains secrets; encrypt before transfer)#BACKUP_CREATED=PASS (path redacted)#' \
+                -e "s#${RUNNER_TEMP//\//\\/}#[runner-temp]#g" \
+                "$output" | awk '
+                  /^(PASS:|FAIL:|SMOKE=PASS|IMAGE_SOURCE_SHA=|IMAGE_MANIFEST_DIGEST=|IMAGE_CONFIG_DIGEST=|DEPLOY_TOOL_SHA=|PG_SERVER_VERSION_NUM=|LIFECYCLE_[A-Z_]+=|PERSISTENCE_[A-Z_]+=|PERSISTENT_[A-Z_]+=|POSTGRES_[A-Z_]+=|SYNTHETIC_[A-Z_]+=|SMOKE_[A-Z_]+=|CREDENTIAL_[A-Z_]+=|RESTORED_[A-Z_]+=|ORIGINAL_[A-Z_]+=|MANAGE_BACKUP_[A-Z_]+=|PRIVATE_[A-Z_]+=|BACKUP_CREATED=)/
+                ' >> "$report"
+            fi
+            rm -f -- "$output"
+            if (( rc == 0 )); then record "$key" PASS; else record "$key" FAIL; status=1; fi
+          }
+
+          run_stage IMAGE_IMPORT bash deploy/private/manage.sh import
+          if (( status == 0 )); then
+            run_stage SMOKE_ACCEPTANCE bash deploy/private/manage.sh smoke "$smoke_state" "$POSTGRES_IMAGE"
+          fi
+          if (( status == 0 )); then
+            run_stage PERSISTENCE_LIFECYCLE bash deploy/private/persistence-acceptance.sh "$POSTGRES_IMAGE" "$lifecycle_root"
+          fi
+
+          inventory_status=0
+          if [[ -d $smoke_state && ! -L $smoke_state && -f $smoke_state/.env && ! -L $smoke_state/.env ]]; then
+            smoke_project=$(sed -n 's/^PRIVATE_PROJECT=//p' "$smoke_state/.env")
+            if [[ $smoke_project =~ ^suanjie-smoke-[0-9a-f]{16}$ ]]; then
+              docker --host unix:///var/run/docker.sock compose --env-file "$smoke_state/.env" -p "$smoke_project" \
+                -f deploy/private/compose.yml -f deploy/private/compose.smoke.yml down --volumes --remove-orphans \
+                > "$evidence/cleanup.out" 2>&1 || inventory_status=1
+              rm -f -- "$evidence/cleanup.out"
+              rm -f -- "$smoke_state/.env" || inventory_status=1
+              rmdir -- "$smoke_state" || inventory_status=1
+            else
+              inventory_status=1
+            fi
+          elif [[ -e $smoke_state || -L $smoke_state ]]; then
+            inventory_status=1
+          fi
+          if resource_report=$(lifecycle_test_resource_inventory); then resource_rc=0; else resource_rc=$?; fi
+          while IFS= read -r line; do
+            key=${line%%=*}
+            value=${line#*=}
+            case "$key" in
+              TEST_CONTAINERS|TEST_VOLUMES|TEST_NETWORKS) record "$key" "$value" ;;
+              RESIDUAL_CONTAINERS|RESIDUAL_VOLUMES|RESIDUAL_NETWORKS) printf '%s\n' "$line" >> "$report" ;;
+            esac
+          done <<< "$resource_report"
+          (( resource_rc == 0 )) || inventory_status=1
+          if [[ ! -e $smoke_state && ! -L $smoke_state && ! -e $lifecycle_root && ! -L $lifecycle_root &&
+                ! -e $evidence/stage.out && ! -e $evidence/cleanup.out ]]; then
+            record TEMPORARY_FILES PASS
+          else
+            record TEMPORARY_FILES FAIL
+            inventory_status=1
+          fi
+          if (( inventory_status == 0 )); then
+            record FINAL_RESOURCE_CLEANUP PASS
+          else
+            record FINAL_RESOURCE_CLEANUP FAIL
+            status=1
+          fi
+          if (( status == 0 )); then printf 'ACCEPTANCE=PASS\n' >> "$report"; else printf 'ACCEPTANCE=FAIL\n' >> "$report"; fi
+          cat "$report"
+          [[ ! -e $RUNNER_TEMP/deploy-02c/report.sha256 && ! -L $RUNNER_TEMP/deploy-02c/report.sha256 ]]
+          (cd "$RUNNER_TEMP/deploy-02c" && sha256sum report.txt > report.sha256)
+          verify_lifecycle_report_checksum "$report" "$RUNNER_TEMP/deploy-02c/report.sha256"
+          exit "$status"
+
+      - name: Verify report checksum
+        id: report
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          source deploy/private/persistence-acceptance-helpers.sh
+          evidence="$RUNNER_TEMP/deploy-02c"
+          report="$evidence/report.txt"
+          checksum="$evidence/report.sha256"
+          mkdir -m 700 -p "$evidence"
+          [[ ! -L $report && ! -L $checksum ]]
+          if [[ ! -s $report ]]; then
+            [[ ! -e $checksum && ! -L $checksum ]]
+            printf 'EVIDENCE_TYPE=SUPPLEMENTAL_DIAGNOSTIC\nIMAGE_IMPORT=NOT_RUN\nSMOKE_ACCEPTANCE=NOT_RUN\nPERSISTENCE_LIFECYCLE=NOT_RUN\nTEST_CONTAINERS=NOT_RUN\nTEST_NETWORKS=NOT_RUN\nTEST_VOLUMES=NOT_RUN\nTEMPORARY_FILES=NOT_RUN\nFINAL_RESOURCE_CLEANUP=NOT_RUN\nHOST_INSTALLATION_ROLLBACK=NOT_RUN\nACCEPTANCE=FAIL\n' > "$report"
+            chmod 600 "$report"
+            (cd "$evidence" && sha256sum report.txt > report.sha256)
+          else
+            chmod 600 "$report"
+            if [[ ! -e $checksum && ! -L $checksum ]]; then
+              if grep -Eq '^ACCEPTANCE=(PASS|FAIL)$' "$report"; then
+                echo 'complete report is missing its original checksum' >&2
+                exit 1
+              fi
+              printf 'EVIDENCE_TYPE=SUPPLEMENTAL_DIAGNOSTIC\nACCEPTANCE=FAIL\n' >> "$report"
+              (cd "$evidence" && sha256sum report.txt > report.sha256)
+            fi
+          fi
+          verify_lifecycle_report_checksum "$report" "$checksum"
+          grep -Fxq 'ACCEPTANCE=PASS' "$report"
+
+      - name: Upload sanitized lifecycle evidence
+        id: evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: deploy-02c-lifecycle-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/deploy-02c/report.txt
+            ${{ runner.temp }}/deploy-02c/report.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Require complete evidence and successful artifact upload
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "${{ steps.runner.outcome }}" == success ]]
+          [[ "${{ steps.acceptance.outcome }}" == success ]]
+          [[ "${{ steps.report.outcome }}" == success ]]
+          [[ "${{ steps.evidence.outcome }}" == success ]]
+          grep -Fxq 'ACCEPTANCE=PASS' "$RUNNER_TEMP/deploy-02c/report.txt"

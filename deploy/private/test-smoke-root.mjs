@@ -47,12 +47,13 @@ async function runCase(responses, expectedFailure) {
   const originalLog = console.log;
   let stage = '';
   let next = 0;
+  const logLines = [];
   globalThis.fetch = async url => {
     const response = responses[next++];
     assert.ok(response, `unexpected request to ${url}`);
     return Response.json(response.body, { status: response.status ?? 200 });
   };
-  console.log = () => {};
+  console.log = value => logLines.push(value);
   try {
     if (expectedFailure) {
       await assert.rejects(() => verifyExistingRoot(credentials, value => { stage = value; }));
@@ -60,6 +61,9 @@ async function runCase(responses, expectedFailure) {
     } else {
       await verifyExistingRoot(credentials, value => { stage = value; });
       assert.equal(next, responses.length);
+      assert.ok(logLines.includes('PASS: RESTORED_REGISTRATION_CLOSED'));
+      assert.ok(logLines.includes('PASS: RESTORED_PAYMENT_COMPLIANCE'));
+      assert.ok(logLines.includes('PASS: RESTORED_TOPUP_CHANNELS_CLOSED'));
     }
   } finally {
     globalThis.fetch = originalFetch;
