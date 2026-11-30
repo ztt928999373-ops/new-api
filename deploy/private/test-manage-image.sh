@@ -62,7 +62,12 @@ fi
 [[ ! -e $log ]] || { echo 'Cold-build rejection contacted Docker.' >&2; exit 1; }
 echo 'COLD_BUILD_REJECTION=PASS (no Docker command executed)'
 
-bash "$here/manage.sh" import >"$tmp/import.out" 2>&1
+if ! bash "$here/manage.sh" import >"$tmp/import.out" 2>&1; then
+  cat "$tmp/import.out" >&2
+  echo 'PINNED_IMPORT_AND_IDENTITY=FAIL (manage.sh import rejected the positive fixture)' >&2
+  exit 1
+fi
+cat "$tmp/import.out"
 grep -Fxq "IMAGE_SOURCE_SHA=$source_sha" "$tmp/import.out"
 grep -Fxq "IMAGE_MANIFEST_DIGEST=${image##*@}" "$tmp/import.out"
 grep -Fxq "IMAGE_CONFIG_DIGEST=$config" "$tmp/import.out"
