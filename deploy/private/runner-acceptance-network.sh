@@ -230,7 +230,7 @@ nft_state_records() {
 
 nft_transient_state_delta_allowed() {
   local before=$1 after=$2 context=$3 from=$4 action id name driver bridge ipv4 ipv6 record
-  local expected_add expected_remove actual_add actual_remove
+  local expected_add expected_remove actual_add actual_remove raw_additions raw_removals policy_additions policy_removals
   [[ -r $before && -r $after && -r $context ]] || return 1
   IFS=$'\t' read -r action id name driver bridge ipv4 ipv6 < "$context" || return 1
   expected_add="$raw/nft.expected-add"
@@ -247,6 +247,29 @@ nft_transient_state_delta_allowed() {
   actual_after=$(nft_state_records "$normalized_after" | sort) || return 1
   comm -13 <(printf '%s\n' "$actual_before" | sed '/^$/d') <(printf '%s\n' "$actual_after" | sed '/^$/d') > "$actual_add" || return 1
   comm -23 <(printf '%s\n' "$actual_before" | sed '/^$/d') <(printf '%s\n' "$actual_after" | sed '/^$/d') > "$actual_remove" || return 1
+  raw_additions="$raw/nft.$from.raw-additions"
+  raw_removals="$raw/nft.$from.raw-removals"
+  policy_additions="$raw/nft.$from.forward-policy-additions"
+  policy_removals="$raw/nft.$from.forward-policy-removals"
+  awk -F '|' '$1 == "TABLE" && $2 == "ip" && $3 == "raw" || $1 == "CHAIN" && $2 == "ip" && $3 == "raw" || $1 == "POLICY" && $2 == "ip" && $3 == "raw"' "$actual_add" | sort > "$raw_additions" || return 1
+  awk -F '|' '$1 == "TABLE" && $2 == "ip" && $3 == "raw" || $1 == "CHAIN" && $2 == "ip" && $3 == "raw" || $1 == "POLICY" && $2 == "ip" && $3 == "raw"' "$actual_remove" | sort > "$raw_removals" || return 1
+  [[ ! -s $raw_removals ]] || return 1
+  if [[ -s $raw_additions ]]; then
+    printf '%s\n' 'CHAIN|ip|raw|PREROUTING' 'POLICY|ip|raw|PREROUTING|filter|prerouting|raw|accept' 'TABLE|ip|raw' | sort > "$raw/expected-empty-raw-table"
+    cmp -s "$raw/expected-empty-raw-table" "$raw_additions" || return 1
+  fi
+  awk -F '|' '$1 == "POLICY" && $2 == "ip6" && $3 == "filter" && $4 == "FORWARD"' "$actual_add" | sort > "$policy_additions" || return 1
+  awk -F '|' '$1 == "POLICY" && $2 == "ip6" && $3 == "filter" && $4 == "FORWARD"' "$actual_remove" | sort > "$policy_removals" || return 1
+  if [[ -s $policy_additions || -s $policy_removals ]]; then
+    printf '%s\n' 'POLICY|ip6|filter|FORWARD|filter|forward|filter|drop' > "$raw/expected-forward-policy-addition"
+    printf '%s\n' 'POLICY|ip6|filter|FORWARD|filter|forward|filter|accept' > "$raw/expected-forward-policy-removal"
+    cmp -s "$raw/expected-forward-policy-addition" "$policy_additions" &&
+      cmp -s "$raw/expected-forward-policy-removal" "$policy_removals" || return 1
+  fi
+  awk -F '|' '!(($1 == "TABLE" && $2 == "ip" && $3 == "raw") || ($1 == "CHAIN" && $2 == "ip" && $3 == "raw") || ($1 == "POLICY" && $2 == "ip" && $3 == "raw") || ($1 == "POLICY" && $2 == "ip6" && $3 == "filter" && $4 == "FORWARD"))' "$actual_add" > "$raw/nft.$from.network-additions" || return 1
+  awk -F '|' '!(($1 == "TABLE" && $2 == "ip" && $3 == "raw") || ($1 == "CHAIN" && $2 == "ip" && $3 == "raw") || ($1 == "POLICY" && $2 == "ip" && $3 == "raw") || ($1 == "POLICY" && $2 == "ip6" && $3 == "filter" && $4 == "FORWARD"))' "$actual_remove" > "$raw/nft.$from.network-removals" || return 1
+  mv "$raw/nft.$from.network-additions" "$actual_add" || return 1
+  mv "$raw/nft.$from.network-removals" "$actual_remove" || return 1
   if [[ $name == *-ipv6 ]]; then
     if [[ $action == ADD ]]; then
       printf '%s\n' \
@@ -256,8 +279,6 @@ nft_transient_state_delta_allowed() {
         "RULE|ip6|nat|DOCKER|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
         "RULE|ip6|filter|DOCKER-INTERNAL|ip6 saddr != $ipv6 iifname != \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER drop" \
         "RULE|ip6|filter|DOCKER-INTERNAL|ip6 daddr != $ipv6 iifname \"$bridge\" oifname != \"$bridge\" counter packets COUNTER bytes COUNTER drop" >> "$expected_add" || return 1
-      printf '%s\n' 'POLICY|ip6|filter|FORWARD|filter|forward|filter|drop' >> "$expected_add" || return 1
-      printf '%s\n' 'POLICY|ip6|filter|FORWARD|filter|forward|filter|accept' >> "$expected_remove" || return 1
     else
       printf '%s\n' \
         "RULE|ip|filter|DOCKER-FORWARD|iifname \"$bridge\" oifname \"$bridge\" counter packets COUNTER bytes COUNTER accept" \
@@ -278,13 +299,19 @@ nft_transient_state_delta_allowed() {
       "RULE|ip|filter|DOCKER-CT|oifname \"$bridge\" ct state related,established counter packets COUNTER bytes COUNTER accept" > "$raw/nft.expected-network-rules" || return 1
     if [[ $sign == add ]]; then cat "$raw/nft.expected-network-rules" >> "$expected_add" || return 1
     else cat "$raw/nft.expected-network-rules" >> "$expected_remove" || return 1; fi
-    if [[ $action == ADD && $from == postinstall ]]; then
-      printf '%s\n' 'TABLE|ip|raw' 'CHAIN|ip|raw|PREROUTING' 'POLICY|ip|raw|PREROUTING|filter|prerouting|raw|accept' >> "$expected_add" || return 1
-    fi
   fi
   sort -o "$expected_add" "$expected_add" || return 1
   sort -o "$expected_remove" "$expected_remove" || return 1
-  cmp -s "$expected_add" "$actual_add" && cmp -s "$expected_remove" "$actual_remove"
+  if ! cmp -s "$expected_add" "$actual_add" || ! cmp -s "$expected_remove" "$actual_remove"; then
+    comm -23 "$expected_add" "$actual_add" | sed 's/^/MISSING_ADD|/' > "$raw/nft.$from.missing-records" || return 1
+    comm -23 "$expected_remove" "$actual_remove" | sed 's/^/MISSING_REMOVE|/' >> "$raw/nft.$from.missing-records" || return 1
+    comm -13 "$expected_add" "$actual_add" | sed 's/^/EXTRA_ADD|/' > "$raw/nft.$from.extra-records" || return 1
+    comm -13 "$expected_remove" "$actual_remove" | sed 's/^/EXTRA_REMOVE|/' >> "$raw/nft.$from.extra-records" || return 1
+    sed -E 's/([0-9]{1,3}\.){3}[0-9]{1,3}(<\/[0-9]{1,3}>)?/<IPV4>\2/g; s/([[:xdigit:]]{0,4}:){2,}[[:xdigit:]:]{0,39}/<IPV6>/g; s/br-[[:xdigit:]]{12}/br-<ID>/g; s/^MISSING_ADD\|/STRUCTURED_NFT_DELTA_MISSING_ADD=/; s/^MISSING_REMOVE\|/STRUCTURED_NFT_DELTA_MISSING_REMOVE=/' "$raw/nft.$from.missing-records" | while IFS= read -r line; do printf '%s\n' "$line"; done
+    sed -E 's/([0-9]{1,3}\.){3}[0-9]{1,3}(<\/[0-9]{1,3}>)?/<IPV4>\2/g; s/([[:xdigit:]]{0,4}:){2,}[[:xdigit:]:]{0,39}/<IPV6>/g; s/br-[[:xdigit:]]{12}/br-<ID>/g; s/^EXTRA_ADD\|/STRUCTURED_NFT_DELTA_EXTRA_ADD=/; s/^EXTRA_REMOVE\|/STRUCTURED_NFT_DELTA_EXTRA_REMOVE=/' "$raw/nft.$from.extra-records" | while IFS= read -r line; do printf '%s\n' "$line"; done
+    return 1
+  fi
+  return 0
 }
 
 snapshot_network_state() {

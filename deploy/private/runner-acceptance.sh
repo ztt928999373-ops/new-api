@@ -495,11 +495,13 @@ docker_local network inspect "$ipv6_network" >/dev/null 2>&1 && fail 'IPv6 test 
 ipv6_network=
 ipv6_network_created=0
 snapshot_network_state pre-build-network-cleanup
-review_docker_global_initialization postinstall pre-build-network-cleanup || fail 'Docker global network initialization differs from the reviewed baseline.'
-compare_network_state postinstall first-network-init 1 || fail 'IPv4 test-network initialization differs from the reviewed transition.'
-compare_network_state first-network-init before-ipv6-network 1 || fail 'IPv4 test-network cleanup differs from the reviewed transition.'
-compare_network_state before-ipv6-network ipv6-network-created 1 || fail 'IPv6 test-network initialization differs from the reviewed transition.'
-compare_network_state ipv6-network-created pre-build-network-cleanup 1 || fail 'IPv6 test-network cleanup differs from the reviewed transition.'
+network_review_rc=0
+if review_docker_global_initialization postinstall pre-build-network-cleanup; then record 'NETWORK_REVIEW_GLOBAL_INITIALIZATION=PASS'; else record 'NETWORK_REVIEW_GLOBAL_INITIALIZATION=FAIL'; network_review_rc=1; fi
+if compare_network_state postinstall first-network-init 1; then record 'NETWORK_REVIEW_POSTINSTALL_TO_IPV4_NETWORK=PASS'; else record 'NETWORK_REVIEW_POSTINSTALL_TO_IPV4_NETWORK=FAIL'; network_review_rc=1; fi
+if compare_network_state first-network-init before-ipv6-network 1; then record 'NETWORK_REVIEW_IPV4_NETWORK_CLEANUP=PASS'; else record 'NETWORK_REVIEW_IPV4_NETWORK_CLEANUP=FAIL'; network_review_rc=1; fi
+if compare_network_state before-ipv6-network ipv6-network-created 1; then record 'NETWORK_REVIEW_IPV6_NETWORK_CREATE=PASS'; else record 'NETWORK_REVIEW_IPV6_NETWORK_CREATE=FAIL'; network_review_rc=1; fi
+if compare_network_state ipv6-network-created pre-build-network-cleanup 1; then record 'NETWORK_REVIEW_IPV6_NETWORK_CLEANUP=PASS'; else record 'NETWORK_REVIEW_IPV6_NETWORK_CLEANUP=FAIL'; network_review_rc=1; fi
+(( network_review_rc == 0 )) || fail 'One or more pre-build Docker network reviews failed; see per-stage results above.'
 
 bash "$here/manage.sh" build
 snapshot_network_state pre-business

@@ -377,14 +377,37 @@ printf 'deploy-01c-mock-1\n' > "$raw/network-first-network-init/test-networks"
 printf 'c407415bf2c0%052d\tdeploy-01c-mock-1\tbridge\tbr-c407415bf2c0\t172.18.0.0/16\t\n' 0 > "$raw/network-first-network-init/test-network-details"
 make_network_fixture pre-business '*raw\n:PREROUTING ACCEPT [COUNTERS]\n:OUTPUT ACCEPT [COUNTERS]\nCOMMIT\n*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT' '*filter\n:FORWARD DROP [COUNTERS]\nCOMMIT' 'table ip6 filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy drop;\n }\n}\ntable ip raw {\n chain PREROUTING {\n  type filter hook prerouting priority raw; policy accept;\n }\n}' 1 1
 write_structured_nft_fixture "$raw/network-postinstall/nft" accept 0 br-c407415bf2c0 172.18.0.0/16 fd42:1c::/64 0
-write_structured_nft_fixture "$raw/network-first-network-init/nft" accept v4 br-c407415bf2c0 172.18.0.0/16 fd42:1c::/64
+write_structured_nft_fixture "$raw/network-first-network-init/nft" accept v4 br-c407415bf2c0 172.18.0.0/16 fd42:1c::/64 0
 write_structured_nft_fixture "$raw/network-pre-business/nft" drop 0 br-1145bfd54216 172.18.0.0/16 fd42:1c::/64
 cp -a "$raw/network-pre-business" "$raw/network-after-cleanup"
 printf '%s\n' after-cleanup > "$raw/network-after-cleanup/.complete"
 initialization_output=$(review_docker_global_initialization postinstall pre-business)
 grep -q 'DOCKER_GLOBAL_INITIALIZATION_REVIEW=PASS' <<< "$initialization_output"
 grep -q 'DOCKER_GLOBAL_INITIALIZATION_TEST-VOLUMES=UNCHANGED' <<< "$initialization_output"
+test_case=r8-real-report-replay
+r8_expected="$tmp/r8-expected.rules"
+r8_actual_before="$tmp/r8-before.records"
+r8_actual_after="$tmp/r8-after.records"
+sed -E 's/<IPV4>\/16/172.18.0.0\/16/g; s/br-<ID>/br-c407415bf2c0/g' "$here/testdata/r8-initial-ipv4-nft-rules.txt" | grep '^RULE|' | sort > "$r8_expected"
+normalize_firewall nft "$raw/network-postinstall/nft" "$tmp/r8-before.normalized" || exit 1
+normalize_firewall nft "$raw/network-first-network-init/nft" "$tmp/r8-after.normalized" || exit 1
+nft_state_records "$tmp/r8-before.normalized" | sort > "$r8_actual_before" || exit 1
+nft_state_records "$tmp/r8-after.normalized" | sort > "$r8_actual_after" || exit 1
+comm -13 "$r8_actual_before" "$r8_actual_after" | sort > "$tmp/r8-actual-added.rules" || exit 1
+cmp -s "$r8_expected" "$tmp/r8-actual-added.rules" || { diff -u "$r8_expected" "$tmp/r8-actual-added.rules"; exit 1; }
+! grep -q '^TABLE|ip|raw$' "$r8_actual_after"
 compare_network_state postinstall first-network-init 1 >/dev/null
+{
+  cat "$raw/network-first-network-init/nft"
+  printf 'table ip raw {\n chain PREROUTING {\n  type filter hook prerouting priority raw; policy accept;\n }\n}\n'
+} > "$tmp/r4-first-network.nft"
+nft_transient_state_delta_allowed "$raw/network-postinstall/nft" "$tmp/r4-first-network.nft" "$raw/postinstall-to-first-network-init.network-context" postinstall
+sed 's/priority raw/priority filter/' "$tmp/r4-first-network.nft" > "$tmp/invalid-raw-init.nft"
+if nft_transient_state_delta_allowed "$raw/network-postinstall/nft" "$tmp/invalid-raw-init.nft" "$raw/postinstall-to-first-network-init.network-context" postinstall >/dev/null; then
+  echo 'R4 transient comparison accepted a noncanonical raw table initialization' >&2
+  exit 1
+fi
+grep -q '^BEGIN postinstall_TO_first-network-init_nft$' "$here/testdata/r4-firewall-diffs.txt"
 cp "$raw/network-pre-business/sysctls" "$tmp/pre-business.sysctls"
 cp -a "$raw/network-pre-business" "$raw/network-before-ipv6-network"
 printf 'before-ipv6-network\n' > "$raw/network-before-ipv6-network/.complete"
@@ -410,12 +433,12 @@ fi
 sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter packets 987 bytes 654321/g' "$raw/network-ipv6-network-created/nft" > "$tmp/counter-changed.nft"
 nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/counter-changed.nft" "$tmp/direct-context" before-ipv6-network
 sed 's/br-1145bfd54216/br-000000000000/g' "$tmp/counter-changed.nft" > "$tmp/wrong-interface.nft"
-if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-interface.nft" "$tmp/direct-context" before-ipv6-network; then
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-interface.nft" "$tmp/direct-context" before-ipv6-network >/dev/null; then
   echo 'structured nftables comparison accepted an unexpected bridge interface' >&2
   exit 1
 fi
 sed 's/172.18.0.0\/16/172.19.0.0\/16/g' "$tmp/counter-changed.nft" > "$tmp/wrong-subnet.nft"
-if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-subnet.nft" "$tmp/direct-context" before-ipv6-network; then
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-subnet.nft" "$tmp/direct-context" before-ipv6-network >/dev/null; then
   echo 'structured nftables comparison accepted an unexpected subnet' >&2
   exit 1
 fi
@@ -435,26 +458,27 @@ structured_context="$raw/before-ipv6-network-to-ipv6-network-created.network-con
 structured_after="$tmp/structured-nft-after"
 cp "$raw/network-ipv6-network-created/nft" "$structured_after"
 sed 's/br-1145bfd54216/br-000000000000/' "$structured_after" > "$tmp/wrong-bridge.nft"
-if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-bridge.nft" "$structured_context" before-ipv6-network; then
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-bridge.nft" "$structured_context" before-ipv6-network >/dev/null; then
   echo 'structured nftables comparison accepted a rule attached to the wrong bridge' >&2
   exit 1
 fi
 sed 's/table ip6 nat/table ip6 filter/' "$structured_after" > "$tmp/wrong-table.nft"
-if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-table.nft" "$structured_context" before-ipv6-network; then
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-table.nft" "$structured_context" before-ipv6-network >/dev/null; then
   echo 'structured nftables comparison accepted a rule in the wrong table' >&2
   exit 1
 fi
-sed 's/policy drop;/policy accept;/' "$structured_after" > "$tmp/wrong-policy.nft"
-if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-policy.nft" "$structured_context" before-ipv6-network; then
+sed 's/policy drop;/policy reject;/' "$structured_after" > "$tmp/wrong-policy.nft"
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/wrong-policy.nft" "$structured_context" before-ipv6-network >/dev/null; then
   echo 'structured nftables comparison accepted the wrong chain policy' >&2
   exit 1
 fi
 sed '/chain DOCKER-FORWARD {/a\  tcp dport 22 counter packets 0 bytes 0 accept' "$structured_after" > "$tmp/unknown-rule.nft"
-if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/unknown-rule.nft" "$structured_context" before-ipv6-network; then
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/unknown-rule.nft" "$structured_context" before-ipv6-network > "$tmp/unknown-rule-diagnostic"; then
   echo 'structured nftables comparison accepted an unknown rule' >&2
   exit 1
 fi
-if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/missing.nft" "$structured_context" before-ipv6-network; then
+grep -q '^STRUCTURED_NFT_DELTA_EXTRA_ADD=RULE|ip|filter|DOCKER-FORWARD|tcp dport 22 ' "$tmp/unknown-rule-diagnostic"
+if nft_transient_state_delta_allowed "$raw/network-before-ipv6-network/nft" "$tmp/missing.nft" "$structured_context" before-ipv6-network >/dev/null; then
   echo 'structured nftables comparison accepted a missing snapshot' >&2
   exit 1
 fi
@@ -612,5 +636,5 @@ grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_IPTABLES-V6=UNCHANGED$' "$
 grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_NFT=UNCHANGED$' "$fixture"
 grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_SYSCTLS=UNCHANGED$' "$fixture"
 grep -q '^NETWORK_PHASE_pre-business_TO_after-cleanup_TEST-NETWORKS=UNCHANGED$' "$fixture"
-echo 'R4_FIREWALL_ARTIFACT_REPLAY=PASS IPv4 IPv6 nftables transient add/remove strict cleanup negative rules wrong bridge wrong subnet'
+echo 'R4_R8_FIREWALL_ARTIFACT_REPLAY=PASS R4_initial_raw_table R8_deferred_global_initialization IPv4 IPv6 nftables strict_cleanup negative_rules'
 echo "RUNNER_ACCEPTANCE_HELPERS=PASS JQ_CASES=$jq_cases MOCK_JSON_CASES=$mock_json_cases"
