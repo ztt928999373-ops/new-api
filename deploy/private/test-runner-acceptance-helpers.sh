@@ -578,6 +578,20 @@ extract_fixture_block before-ipv6-network_TO_ipv6-network-created_nft "$replay_d
   awk '/^-[[:space:]]+type filter hook forward priority filter; policy accept;|^\+[[:space:]]+type filter hook forward priority filter; policy drop;/' "$replay_dir/init-nft-v6.source"
 } > "$replay_dir/init-nft.diff"
 docker_initialization_diff_allowed nft "$replay_dir/init-nft.diff"
+(
+  set -Eeuo pipefail
+  readonly raw="$replay_dir"
+  readonly acceptance_sentinel='unchanged'
+  docker_initialization_diff_allowed iptables-v4 "$replay_dir/init-v4.diff"
+  [[ $raw == "$replay_dir" && $acceptance_sentinel == unchanged ]]
+  if printf '%s\n' '+[COUNTERS] -A INPUT -p tcp --dport 22 -j ACCEPT' > "$replay_dir/unauthorized-v4.diff"; then
+    if docker_initialization_diff_allowed iptables-v4 "$replay_dir/unauthorized-v4.diff"; then
+      echo 'readonly runner context accepted an unauthorized IPv4 rule change' >&2
+      exit 1
+    fi
+  fi
+  [[ $raw == "$replay_dir" && $acceptance_sentinel == unchanged ]]
+)
 cp "$replay_dir/postinstall_TO_first-network-init_iptables-v4.diff" "$replay_dir/unexpected.diff"
 printf '%s\n' '+[COUNTERS] -A INPUT -p tcp --dport 22 -j ACCEPT' >> "$replay_dir/unexpected.diff"
 if docker_transient_firewall_diff_allowed iptables-v4 "$replay_dir/unexpected.diff" "$replay_dir/v4.context"; then

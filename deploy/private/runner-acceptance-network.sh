@@ -496,7 +496,7 @@ docker_transient_firewall_diff_allowed() {
 }
 
 docker_initialization_diff_allowed() {
-  local family=$1 file=$2 line sign body raw=0 prerouting=0 output=0 commit=0 forward_old=0 forward_new=0 nft_drop_old=0 nft_drop_new=0 nft_raw=0 nft_prerouting=0 nft_prerouting_policy=0 nft_closures=0
+  local family=$1 file=$2 line sign body raw_table_count=0 prerouting=0 output=0 commit=0 forward_old=0 forward_new=0 nft_drop_old=0 nft_drop_new=0 nft_raw=0 nft_prerouting=0 nft_prerouting_policy=0 nft_closures=0
   while IFS= read -r line; do
     [[ $line == '--- '* || $line == '+++ '* || $line == '@@ '* ]] && continue
     [[ $line == -* || $line == +* ]] || continue
@@ -517,7 +517,7 @@ docker_initialization_diff_allowed() {
       continue
     fi
     case "$family:$line" in
-      iptables-v4:+\*raw) ((raw+=1)) ;;
+      iptables-v4:+\*raw) ((raw_table_count+=1)) ;;
       iptables-v4:+:PREROUTING\ ACCEPT\ \[COUNTERS\]) ((prerouting+=1)) ;;
       iptables-v4:+:OUTPUT\ ACCEPT\ \[COUNTERS\]) ((output+=1)) ;;
       iptables-v4:+COMMIT) ((commit+=1)) ;;
@@ -527,7 +527,7 @@ docker_initialization_diff_allowed() {
     esac
   done < "$file"
   case $family in
-    iptables-v4) (( raw == 1 && prerouting == 1 && output == 1 && commit == 1 )) ;;
+    iptables-v4) (( raw_table_count == 1 && prerouting == 1 && output == 1 && commit == 1 )) ;;
     iptables-v6) (( forward_old == 1 && forward_new == 1 )) ;;
     nft) (( nft_drop_old == 1 && nft_drop_new == 1 && nft_raw == 1 && nft_prerouting == 1 && nft_prerouting_policy == 1 && nft_closures == 2 )) ;;
   esac
