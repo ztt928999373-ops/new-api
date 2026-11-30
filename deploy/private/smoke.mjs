@@ -229,6 +229,7 @@ async function verify(setStage) {
   const reveal = await request(`/api/token/${matches[0].id}/key`, { bearer, body: {} });
   requireCondition(reveal.success === true && typeof reveal.data?.key === 'string' && reveal.data.key.length > 16);
   const modelKey = reveal.data.key.startsWith('sk-') ? reveal.data.key : `sk-${reveal.data.key}`;
+  console.log('PASS: API_KEY_CREATED=true');
 
   setStage('single model relay to isolated fixture');
   requireCondition(await mockCount() === 0);
@@ -237,5 +238,7 @@ async function verify(setStage) {
   } });
   requireCondition(completion.object === 'chat.completion' && completion.choices?.[0]?.message?.content === answer &&
     Object.entries(usage).every(([field, value]) => completion.usage?.[field] === value));
+  console.log('PASS: MOCK_TEXT_MODEL_CALL=true');
   requireCondition(await mockCount() === 1);
+  console.log('PASS: MOCK_UPSTREAM_CALL_COUNT=1');
 }

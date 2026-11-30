@@ -62,6 +62,40 @@ trap finish EXIT
 
 state_project() { sed -n 's/^PRIVATE_PROJECT=//p' "$1/.env"; }
 
+verify_private_runtime() {
+  local state_dir=$1 port=$2 project app_id db_id app_inspect db_inspect database_inspect edge_inspect
+  project=$(state_project "$state_dir")
+  app_id=$(compose_state "$state_dir" "$here/compose.yml" ps -q app)
+  db_id=$(compose_state "$state_dir" "$here/compose.yml" ps -q db)
+  [[ -n $app_id && -n $db_id ]] || fail 'PRIVATE_RUNTIME_CONTAINERS=FAIL (missing app or database).'
+  app_inspect=$(docker_local inspect "$app_id") || fail 'PRIVATE_RUNTIME_INSPECT=FAIL (app inspect failed).'
+  jq -e --arg port "$port" '
+    length == 1 and
+    (.[0].HostConfig.PortBindings | keys) == ["3000/tcp"] and
+    .[0].HostConfig.PortBindings["3000/tcp"] == [{"HostIp":"127.0.0.1","HostPort":$port}]
+  ' <<<"$app_inspect" >/dev/null || fail 'PRIVATE_APP_LOOPBACK_BINDING=FAIL (actual mapping is not IPv4 loopback only).'
+  db_inspect=$(docker_local inspect "$db_id") || fail 'PRIVATE_RUNTIME_INSPECT=FAIL (database inspect failed).'
+  jq -e 'length == 1 and ((.[0].HostConfig.PortBindings // {}) | length) == 0' <<<"$db_inspect" >/dev/null \
+    || fail 'PRIVATE_POSTGRES_NO_HOST_PORTS=FAIL (database has a host port mapping).'
+  jq -e --arg database "${project}_database" --arg edge "${project}_edge" '
+    length == 1 and
+    (.[0].NetworkSettings.Networks | keys | sort) == ([$database, $edge] | sort)
+  ' <<<"$app_inspect" >/dev/null || fail 'PRIVATE_APP_NETWORK_MEMBERSHIP=FAIL.'
+  jq -e --arg database "${project}_database" 'length == 1 and (.[0].NetworkSettings.Networks | keys) == [$database]' \
+    <<<"$db_inspect" >/dev/null || fail 'PRIVATE_DATABASE_NETWORK_MEMBERSHIP=FAIL.'
+  database_inspect=$(docker_local network inspect "${project}_database") || fail 'PRIVATE_DATABASE_NETWORK_INSPECT=FAIL.'
+  jq -e --arg name "${project}_database" '
+    length == 1 and .[0].Name == $name and .[0].Internal == true and
+    .[0].Options["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated"
+  ' <<<"$database_inspect" >/dev/null || fail 'PRIVATE_DATABASE_INTERNAL_NETWORK=FAIL.'
+  edge_inspect=$(docker_local network inspect "${project}_edge") || fail 'PRIVATE_EDGE_NETWORK_INSPECT=FAIL.'
+  jq -e --arg name "${project}_edge" 'length == 1 and .[0].Name == $name and .[0].Internal == false' \
+    <<<"$edge_inspect" >/dev/null || fail 'PRIVATE_EDGE_NETWORK_STATE=FAIL.'
+  record 'PRIVATE_APP_LOOPBACK_BINDING=PASS (127.0.0.1 only)'
+  record 'PRIVATE_POSTGRES_NO_HOST_PORTS=PASS'
+  record 'PRIVATE_DATABASE_INTERNAL_NETWORK=PASS (actual network and container attachments match)'
+}
+
 run_root_acceptance() {
   local state=$1 mode=$2 project output owner mode_bits
   project=$(state_project "$state")
@@ -88,6 +122,7 @@ run_root_acceptance() {
 
 bash "$manager" init "$original" "$pg_image" "$app_port"
 bash "$manager" start "$original"
+verify_private_runtime "$original" "$app_port"
 for attempt in {1..60}; do
   if curl --fail --silent --show-error "http://127.0.0.1:$app_port/api/status" > "$root/status.json"; then break; fi
   (( attempt < 60 )) || fail 'Original app did not become healthy.'
@@ -149,6 +184,7 @@ restored_app_volume="${restored_project}_app-data"
 restored_file_marker=$(docker_local run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -v "$restored_app_volume:/data:ro" --entrypoint /bin/bash "$pg_image" -eu -c 'cat /data/.deploy-acceptance-marker')
 [[ $restored_file_marker == "$marker" ]] || fail 'App-data marker did not survive backup and restore.'
 bash "$manager" start "$restored"
+verify_private_runtime "$restored" "$restore_port"
 for attempt in {1..60}; do
   if curl --fail --silent --show-error "http://127.0.0.1:$restore_port/api/status" > "$root/restored-status.json"; then break; fi
   (( attempt < 60 )) || fail 'Restored app did not become healthy.'

@@ -2,6 +2,8 @@
 
 **固定镜像部署准备（DEPLOY-02C）。** R10 历史宿主网络验收基线为源码 SHA `6132c5d8cb5d95e28a6444af4def7da780c2776f`；它不是当前部署镜像。当前部署镜像源码 SHA 为 `bc610398bc61fb5822399bd357ff8fb8488b9be6`，固定 Manifest Digest 为 `sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c`，Config Digest 为 `sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5`。`manage.sh` 当前工具 SHA 是实际部署资产 Git 提交 SHA，与镜像源码 SHA 分开记录。正式服务器路径只允许导入并校验固定 GHCR Digest，`manage.sh build` 明确拒绝冷构建；镜像发布与动态生命周期验收仍需各自审批。本 PR 的普通 CI 不触发 Docker 生命周期 Workflow。
 
+当前固定镜像动态入口仅为 `.github/workflows/deploy-02c-lifecycle-acceptance.yml`。在所有者对合并后的精确 `product/v1` SHA 单次授权后，按顺序导入并核验固定镜像、运行 `manage.sh smoke`（复用 `smoke.mjs` 覆盖 Root 登录、注册/充值关闭、API Key、Mock 渠道及文本模型调用），再运行 PostgreSQL 持久化/备份/恢复/日志生命周期验收，最后检查临时状态目录及测试容器、网络、卷残留。运行时检查实际 Smoke 容器无宿主端口且只加入内部隔离网络、私有实例 app 仅发布至 `127.0.0.1`、PostgreSQL 无宿主端口且仅位于实际内部数据库网络。报告仅上传脱敏阶段状态和摘要，不上传凭据、`.env`、备份或完整私有状态；报告/校验和/Artifact 任一失败均不得视为验收成功。R10 及旧 `runner-acceptance.sh` 是历史宿主网络证据，不是当前入口；`HOST_INSTALLATION_ROLLBACK=NOT_RUN`，Runner 生命周期检查也不等于服务器软件包回滚。
+
 Hosted Runner 网络验收分别记录 Docker 安装后基线、网络初始化中间快照、首次网络测试结束后的 `pre-business` 基线和业务清理后的快照。Docker 全局初始化只审核 `postinstall` 到 `pre-business` 的最终持久差异；中间快照中的临时变化只接受已核验的 Docker IPv6 初始化差异、精确 Docker 桥接规则形态及本次 run 的测试资源名；业务清理要求 `pre-business` 与 `after-cleanup` 的防火墙、sysctl、服务、监听及资源清单严格无差异。完整证据缺失或存在未知变化即失败。该流程不代表宿主软件包回滚。Root 初始化容器 stdout 仅承载单个凭据 JSON，阶段诊断仅写 stderr；凭据文件须为宿主 UID/GID 所有、0600 且恢复容器只读挂载，报告不包含凭据值。
 
 ## 1. 私有隧道测试与公网生产门禁

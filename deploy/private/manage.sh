@@ -224,13 +224,30 @@ if [[ $action == smoke ]]; then
     require_fresh_project
     compose pull db mock
     cleanup_smoke() {
-        local rc=$?
+        local rc=$? cleanup_rc=0 containers volumes networks
         trap - EXIT
         if ! compose down --volumes; then
             echo "Smoke cleanup failed for $project; inspect only this synthetic project." >&2
-            (( rc != 0 )) || rc=1
+            cleanup_rc=1
         fi
-        if (( rc == 0 )); then echo 'SMOKE=PASS (synthetic PostgreSQL 17 only)'; fi
+        containers=$(docker_local ps -aq --filter "label=com.docker.compose.project=$project") || cleanup_rc=1
+        volumes=$(docker_local volume ls -q --filter "label=com.docker.compose.project=$project") || cleanup_rc=1
+        networks=$(docker_local network ls -q --filter "label=com.docker.compose.project=$project") || cleanup_rc=1
+        [[ -z $containers && -z $volumes && -z $networks ]] || cleanup_rc=1
+        if (( cleanup_rc == 0 )); then
+            [[ -f $state/.env && ! -L $state/.env && $(find "$state" -mindepth 1 -maxdepth 1 -print | wc -l) -eq 1 ]] || cleanup_rc=1
+            if (( cleanup_rc == 0 )); then
+                rm -f -- "$state/.env" || cleanup_rc=1
+                rmdir -- "$state" || cleanup_rc=1
+            fi
+        fi
+        [[ ! -e $state/.env && ! -e $state ]] || cleanup_rc=1
+        if (( cleanup_rc == 0 )); then
+            echo 'SMOKE_RESOURCE_CLEANUP=PASS'
+        else
+            echo 'SMOKE_RESOURCE_CLEANUP=FAIL' >&2
+        fi
+        if (( rc == 0 && cleanup_rc == 0 )); then echo 'SMOKE=PASS (synthetic PostgreSQL 17 only)'; else (( rc != 0 )) || rc=1; fi
         exit "$rc"
     }
     trap cleanup_smoke EXIT
@@ -241,9 +258,19 @@ if [[ $action == smoke ]]; then
     db_id=$(compose ps -q db)
     mock_id=$(compose ps -q mock)
     for id in "$app_id" "$db_id" "$mock_id"; do
-        [[ -n $id && $(docker_local inspect --format '{{len .HostConfig.PortBindings}}|{{len .NetworkSettings.Networks}}' "$id") == '0|1' ]] || die 'Smoke container unexpectedly has ports or multiple networks.'
+        [[ -n $id ]] || die 'SMOKE_CONTAINER_TOPOLOGY=FAIL (missing container).'
+        docker_local inspect "$id" | jq -e --arg network "${project}_database" '
+            length == 1 and
+            ((.[0].HostConfig.PortBindings // {}) | length) == 0 and
+            (.[0].NetworkSettings.Networks | keys) == [$network]
+        ' >/dev/null || die 'SMOKE_CONTAINER_TOPOLOGY=FAIL (ports or network attachment mismatch).'
     done
-    [[ $(docker_local network inspect --format '{{.Internal}}' "${project}_database") == true ]] || die 'Smoke network is not internal.'
+    docker_local network inspect "${project}_database" | jq -e --arg name "${project}_database" '
+        length == 1 and .[0].Name == $name and .[0].Internal == true and
+        .[0].Options["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated"
+    ' >/dev/null || die 'SMOKE_INTERNAL_NETWORK=FAIL (internal or isolated network contract mismatch).'
+    echo 'SMOKE_CONTAINER_PORTS=PASS (none)'
+    echo 'SMOKE_NETWORK_ISOLATION=PASS (single internal isolated network; no external route)'
     compose exec -T mock bun /fixture/smoke.mjs verify
     exit 0
 fi
