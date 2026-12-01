@@ -94,7 +94,7 @@ jobs:
                 -e 's#Backup complete: .* (contains secrets; encrypt before transfer)#BACKUP_CREATED=PASS (path redacted)#' \
                 -e "s#${RUNNER_TEMP//\//\\/}#[runner-temp]#g" \
                 "$output" | awk '
-                  /^(PASS:|FAIL:|SMOKE=PASS|IMAGE_SOURCE_SHA=|IMAGE_MANIFEST_DIGEST=|IMAGE_CONFIG_DIGEST=|DEPLOY_TOOL_SHA=|PG_SERVER_VERSION_NUM=|LIFECYCLE_[A-Z_]+=|PERSISTENCE_[A-Z_]+=|PERSISTENT_[A-Z_]+=|POSTGRES_[A-Z_]+=|SYNTHETIC_[A-Z_]+=|SMOKE_[A-Z_]+=|CREDENTIAL_[A-Z_]+=|RESTORED_[A-Z_]+=|ORIGINAL_[A-Z_]+=|MANAGE_BACKUP_[A-Z_]+=|PRIVATE_[A-Z_]+=|BACKUP_CREATED=)/
+                  /^(PASS:|FAIL:|SMOKE=PASS|IMAGE_SOURCE_SHA=|IMAGE_MANIFEST_DIGEST=|IMAGE_CONFIG_DIGEST=|IMAGE_RUNTIME_ID=|DEPLOY_TOOL_SHA=|PG_SERVER_VERSION_NUM=|LIFECYCLE_[A-Z_]+=|PERSISTENCE_[A-Z_]+=|PERSISTENT_[A-Z_]+=|POSTGRES_[A-Z_]+=|SYNTHETIC_[A-Z_]+=|SMOKE_[A-Z_]+=|CREDENTIAL_[A-Z_]+=|RESTORED_[A-Z_]+=|ORIGINAL_[A-Z_]+=|MANAGE_BACKUP_[A-Z_]+=|PRIVATE_[A-Z_]+=|BACKUP_CREATED=)/
                 ' >> "$report"
             fi
             rm -f -- "$output"

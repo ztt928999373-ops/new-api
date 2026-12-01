@@ -9,8 +9,10 @@ repo=$(git -C "$here" rev-parse --show-toplevel)
 revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
 image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c'
 config_digest='sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5'
+manifest_digest=${image##*@}
 tool_revision=$(git -C "$repo" rev-parse HEAD)
 source_url=https://github.com/ztt928999373-ops/new-api
+runtime_image_id=
 unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 unset PRIVATE_PROJECT PRIVATE_POSTGRES_IMAGE PRIVATE_PORT PRIVATE_DB_ADMIN_PASSWORD PRIVATE_DB_PASSWORD PRIVATE_SESSION_SECRET PRIVATE_CRYPTO_SECRET
 unset COMPOSE_PROFILES COMPOSE_REMOVE_ORPHANS COMPOSE_ENV_FILES
@@ -33,20 +35,53 @@ check_docker() {
 }
 
 verify_image() {
-    local ref=$1 meta file expected actual image_id repo_digests
+    local ref=$1 inspect manifest manifest_sha actual file expected
     [[ $ref == "$image" ]] || die 'Application image reference is not the reviewed digest.'
-    image_id=$(docker_local image inspect --format '{{.Id}}' "$ref")
-    [[ $image_id == "$config_digest" ]] || die 'Application image config digest does not match the reviewed image.'
-    repo_digests=$(docker_local image inspect --format '{{json .RepoDigests}}' "$ref")
-    jq -e --arg image "$image" 'type == "array" and index($image) != null' <<<"$repo_digests" >/dev/null \
-        || die 'Application image RepoDigests does not contain the reviewed manifest digest.'
-    meta=$(docker_local image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{index .Config.Labels "org.opencontainers.image.source"}} {{index .Config.Labels "org.opencontainers.image.licenses"}} {{json .Config.Entrypoint}}' "$ref")
-    [[ $meta == "linux/amd64 $revision $source_url AGPL-3.0-only [\"/new-api\"]" ]] || die 'Application image identity does not match the approved source.'
+    if ! manifest=$(docker_local buildx imagetools inspect --raw "$ref" 2>/dev/null); then
+        die 'Could not read the pinned OCI manifest from the registry.'
+    fi
+    manifest_sha=$(printf '%s' "$manifest" | sha256sum)
+    [[ ${manifest_sha%% *} == "${manifest_digest#sha256:}" ]] || die 'Registry manifest bytes do not match the pinned manifest digest.'
+    jq -e --arg config "$config_digest" '
+        .schemaVersion == 2 and
+        (.mediaType == "application/vnd.oci.image.manifest.v1+json" or
+         .mediaType == "application/vnd.docker.distribution.manifest.v2+json") and
+        .config.digest == $config and
+        (.layers | type == "array")
+    ' <<<"$manifest" >/dev/null || die 'Pinned manifest does not reference the reviewed config digest.'
+
+    if ! inspect=$(docker_local image inspect "$ref"); then
+        die 'Could not inspect the pulled application image.'
+    fi
+    runtime_image_id=$(jq -er \
+        --arg image "$image" \
+        --arg manifest "$manifest_digest" \
+        --arg config "$config_digest" \
+        --arg revision "$revision" \
+        --arg source "$source_url" \
+        'if length == 1 and
+         (.[0].Id == $manifest or .[0].Id == $config) and
+         ((.[0].Descriptor == null) or
+          (.[0].Descriptor.digest == $manifest and
+           (.[0].Descriptor.mediaType == "application/vnd.oci.image.manifest.v1+json" or
+            .[0].Descriptor.mediaType == "application/vnd.docker.distribution.manifest.v2+json"))) and
+         (.[0].RepoDigests | type == "array" and index($image) != null) and
+         .[0].Os == "linux" and .[0].Architecture == "amd64" and
+         .[0].Config.Labels["org.opencontainers.image.revision"] == $revision and
+         .[0].Config.Labels["org.opencontainers.image.source"] == $source and
+         .[0].Config.Labels["org.opencontainers.image.licenses"] == "AGPL-3.0-only" and
+         .[0].Config.Entrypoint == ["/new-api"]
+         then .[0].Id else empty end' <<<"$inspect") \
+        || die 'Pulled image identity does not match the approved manifest, platform, or source.'
     for file in LICENSE NOTICE THIRD-PARTY-LICENSES.md; do
         expected=$(git -C "$repo" cat-file blob "$revision:$file" | sha256sum)
         actual=$(docker_local run --rm --pull never --platform linux/amd64 --network none --read-only --cap-drop ALL --entrypoint sha256sum "$ref" "/licenses/$file")
         [[ ${actual%% *} == "${expected%% *}" ]] || die "Image license checksum mismatch: $file"
     done
+}
+
+approved_runtime_image_id() {
+    [[ $1 == "$config_digest" || $1 == "$manifest_digest" ]]
 }
 
 validate_pg() {
@@ -164,8 +199,8 @@ case $action in
         [[ $# == 1 ]] || die 'Usage: manage.sh import'
         docker_local pull --platform linux/amd64 "$image"
         verify_image "$image"
-        printf 'IMAGE_SOURCE_SHA=%s\nIMAGE_MANIFEST_DIGEST=%s\nIMAGE_CONFIG_DIGEST=%s\nDEPLOY_TOOL_SHA=%s\n' \
-            "$revision" "${image##*@}" "$config_digest" "$tool_revision"
+        printf 'IMAGE_SOURCE_SHA=%s\nIMAGE_MANIFEST_DIGEST=%s\nIMAGE_CONFIG_DIGEST=%s\nIMAGE_RUNTIME_ID=%s\nDEPLOY_TOOL_SHA=%s\n' \
+            "$revision" "$manifest_digest" "$config_digest" "$runtime_image_id" "$tool_revision"
         exit 0 ;;
     init|smoke|start|status|stop|stop-app|restart|backup|restore|prune-logs) ;;
     *) die 'Usage: manage.sh import | init STATE PG_DIGEST [PORT] | smoke NEW_STATE PG_DIGEST | start/status/stop/stop-app/restart/prune-logs STATE | backup STATE | restore NEW_STATE TRUSTED_BACKUP [PORT]' ;;
@@ -192,7 +227,6 @@ case $action in
         [[ $project == suanjie-private-* ]] || die 'Not a private deployment backup.'
         validate_port "${4:-3000}"
         verify_image "$image"
-        expected_id=$(docker_local image inspect --format '{{.Id}}' "$image")
         for file in database.dump app-data.tar secrets.env versions.txt SHA256SUMS; do
             [[ -f $backup/$file && ! -L $backup/$file && -O $backup/$file && $(stat -c %a "$backup/$file") == 600 ]] || die 'Backup file is missing or not owner-only.'
         done
@@ -202,7 +236,8 @@ case $action in
            ${backup_version_lines[1]} == "APP_IMAGE_REF=$image" &&
            ${backup_version_lines[2]} =~ ^DEPLOY_TOOL_REVISION=[0-9a-f]{40}$ &&
            ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
-           ${backup_version_lines[4]} == "APP_IMAGE_ID=$expected_id" ]] || die 'Backup requires valid original source, image and database identities.'
+           ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]] || die 'Backup requires valid original source, image and database identities.'
+        approved_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}" || die 'Backup image ID is not an approved runtime identity for the pinned manifest.'
         # Recompute only the fixed files, rather than opening arbitrary paths from a manifest.
         [[ $(cd -- "$backup"; sha256sum database.dump app-data.tar secrets.env versions.txt) == "$(cat "$backup/SHA256SUMS")" ]] || die 'Backup checksums do not match.'
         suffix=$(openssl rand -hex 8)
@@ -292,7 +327,7 @@ case $action in
     restart)
         check_app_image
         id=$(compose ps --all -q app)
-        [[ -n $id && $(docker_local inspect --format '{{.Image}}' "$id") == "$(docker_local image inspect --format '{{.Id}}' "$image")" ]] || die 'Existing app container does not match the approved image digest.'
+        [[ -n $id && $(docker_local inspect --format '{{.Image}}' "$id") == "$runtime_image_id" ]] || die 'Existing app container does not match the approved image digest.'
         compose restart app
         # Wait without replacing services or applying new configuration.
         for ((i=0; i<36; i++)); do
@@ -309,7 +344,7 @@ case $action in
         app_id=$(compose ps --all -q app)
         [[ -n $app_id ]] || die 'An existing stopped app container is required.'
         app_image_id=$(docker_local inspect --format '{{.Image}}' "$app_id")
-        [[ $app_image_id == "$(docker_local image inspect --format '{{.Id}}' "$image")" ]] || die 'Stopped app and approved image digest differ.'
+        [[ $app_image_id == "$runtime_image_id" ]] || die 'Stopped app and approved image digest differ.'
         check_pg17
         backup=$(mktemp -d "$state/backup-XXXXXXXXXX")
         compose exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec pg_dump -w -h 127.0.0.1 -U suanjie -d suanjie --format=custom --no-owner --no-acl' > "$backup/database.dump"
