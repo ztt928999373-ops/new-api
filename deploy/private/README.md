@@ -73,7 +73,7 @@ git diff --stat "$base" HEAD
 bash deploy/private/manage.sh import
 ```
 
-构建只将固定 Git 对象归档传给仓库根 Dockerfile，复用冻结 Bun 依赖、固定构建镜像和后端嵌入前端流程。不会从工作目录复制私有文件，不推送镜像。构建/导入均核验 Linux amd64、OCI 源码 revision、来源、入口及镜像内三份许可文件的 SHA-256；记录输出的镜像 ID。已有同标签镜像不会被导入操作覆盖。镜像标签和本机 Docker 管理员同属信任边界，不是签名证明。
+构建只将固定 Git 对象归档传给仓库根 Dockerfile，复用冻结 Bun 依赖、固定构建镜像和后端嵌入前端流程。不会从工作目录复制私有文件，不推送镜像。导入会读取固定 Registry manifest 的原始 OCI JSON，校验其字节 SHA-256 与 pinned manifest digest 一致，并核验 config descriptor digest；随后核对本机 RepoDigest、平台、源码标签、入口及镜像内三份许可文件的 SHA-256。Docker 传统 image store 的 `.Id` 是 config digest；containerd image store 可能用 manifest descriptor digest 作为 `.Id`。工具仅接受这两个与已审核 manifest/config 配对的运行时 ID，并要求现有容器 `.Image` 与本机镜像运行时 ID 完全一致。备份版本清单沿用 `APP_IMAGE_ID` 字段以兼容历史格式，只允许这两个固定值，因此传统与 containerd 存储后端间可恢复同一固定镜像。记录输出的 manifest、config 和运行时 ID。已有同标签镜像不会被导入操作覆盖。镜像标签和本机 Docker 管理员同属信任边界，不是签名证明。
 
 选择并审核官方 PostgreSQL 17 的安全补丁版本。示例为 `17.12-bookworm`，服务器执行时先复核公告。下面使用精确 tag 查得顶层 manifest digest，核实为官方仓库且包含 `linux/amd64` 后采用，不使用浮动 `17` 或 `latest`：
 
