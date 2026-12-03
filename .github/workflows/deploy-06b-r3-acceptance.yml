@@ -100,8 +100,8 @@ jobs:
         run: |
           set -Eeuo pipefail
           report="$EVIDENCE/report.txt"
-          if PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/manage.sh import > "$EVIDENCE/import.log" 2>&1; then sed -i 's/^IMAGE_IMPORT=NOT_RUN$/IMAGE_IMPORT=PASS/' "$report"; else sed -i 's/^IMAGE_IMPORT=NOT_RUN$/IMAGE_IMPORT=FAIL/' "$report"; sed -n -E '/^(FAIL:|IMAGE_IMPORT=|Could not read the pinned OCI manifest|Pulled image identity|Pinned manifest)/p' "$EVIDENCE/import.log"; exit 1; fi
-          if PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/manage.sh smoke "$EVIDENCE/smoke-state" "$POSTGRES_IMAGE" > "$EVIDENCE/smoke.log" 2>&1; then sed -i 's/^SMOKE_ACCEPTANCE=NOT_RUN$/SMOKE_ACCEPTANCE=PASS/' "$report"; else sed -i 's/^SMOKE_ACCEPTANCE=NOT_RUN$/SMOKE_ACCEPTANCE=FAIL/' "$report"; sed -n -E '/^(FAIL:|SMOKE[^ ]*=|SMOKE=|PRIVATE_[A-Z_]+=[A-Z_]+|PASS: (status|CREDENTIAL|RESTORED|REGISTRATION|TOPUP|PAYMENT|API_KEY|MOCK_))/p' "$EVIDENCE/smoke.log"; exit 1; fi
+          if PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/manage.sh import > "$EVIDENCE/import.log" 2>&1; then sed -i 's/^IMAGE_IMPORT=NOT_RUN$/IMAGE_IMPORT=PASS/' "$report"; else sed -i 's/^IMAGE_IMPORT=NOT_RUN$/IMAGE_IMPORT=FAIL/' "$report"; tail -n 20 "$EVIDENCE/import.log" | sed -E 's/(password|secret|token|key)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g; s/suanjie-private-[0-9a-f]{16}/suanjie-private-<id>/g'; exit 1; fi
+          if PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/manage.sh smoke "$EVIDENCE/smoke-state" "$POSTGRES_IMAGE" > "$EVIDENCE/smoke.log" 2>&1; then sed -i 's/^SMOKE_ACCEPTANCE=NOT_RUN$/SMOKE_ACCEPTANCE=PASS/' "$report"; else sed -i 's/^SMOKE_ACCEPTANCE=NOT_RUN$/SMOKE_ACCEPTANCE=FAIL/' "$report"; tail -n 30 "$EVIDENCE/smoke.log" | sed -E 's/(password|secret|token|key)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g; s/suanjie-private-[0-9a-f]{16}/suanjie-private-<id>/g'; exit 1; fi
           if RUNNER_TEMP="$RUNNER_TEMP" DEPLOY_R3_CREDENTIAL_TEST_IMAGE="suanjie-r3-credential-test:$CANDIDATE_SHA" DEPLOY_R3_FRONTEND_DIST_DIR="$GITHUB_WORKSPACE/web/dist" PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/persistence-acceptance.sh "$POSTGRES_IMAGE" "$RUNNER_TEMP/deploy-01c/lifecycle" > "$EVIDENCE/lifecycle.log" 2>&1; then
             grep -Fqx 'PERSISTENCE_ACCEPTANCE=PASS' "$EVIDENCE/lifecycle.log"
             grep -Fqx 'LIFECYCLE_RESOURCE_CLEANUP=PASS' "$EVIDENCE/lifecycle.log"
@@ -110,7 +110,7 @@ jobs:
             : > "$EVIDENCE/lifecycle.pass"
           else
             sed -i 's/^POSTGRES_LIFECYCLE=NOT_RUN$/POSTGRES_LIFECYCLE=FAIL/; s/^KEYRING_BACKUP_RESTORE=NOT_RUN$/KEYRING_BACKUP_RESTORE=FAIL/; s/^LEGACY_BACKUP_FORMAT_COMPAT=NOT_RUN$/LEGACY_BACKUP_FORMAT_COMPAT=FAIL/; s/^LEGACY_APP_UPGRADE=NOT_RUN$/LEGACY_APP_UPGRADE=FAIL/' "$report"
-            sed -n -E '/^(FAIL:|PERSISTENCE_|KEYRING_|AGE_|LEGACY_|POSTGRES_|MANAGED_|RUNTIME_|FRONTEND_|PRIVATE_|RESTORED_|ORIGINAL_|CANDIDATE_)/p' "$EVIDENCE/lifecycle.log"
+            tail -n 30 "$EVIDENCE/lifecycle.log" | sed -E 's/(password|secret|token|key)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g; s/suanjie-private-[0-9a-f]{16}/suanjie-private-<id>/g'
             exit 1
           fi
 
