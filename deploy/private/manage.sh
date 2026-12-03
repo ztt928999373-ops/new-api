@@ -346,8 +346,13 @@ if [[ $action == smoke ]]; then
         networks=$(docker_local network ls -q --filter "label=com.docker.compose.project=$project") || cleanup_rc=1
         [[ -z $containers && -z $volumes && -z $networks ]] || cleanup_rc=1
         if (( cleanup_rc == 0 )); then
-            [[ -f $state/.env && ! -L $state/.env && $(find "$state" -mindepth 1 -maxdepth 1 -print | wc -l) -eq 1 ]] || cleanup_rc=1
+            [[ -f $state/.env && ! -L $state/.env && -d $state/keyring && ! -L $state/keyring && -O $state/keyring && $(stat -c %a "$state/keyring") == 700 &&
+                -f $state/keyring/supplier.ring && ! -L $state/keyring/supplier.ring && -O $state/keyring/supplier.ring && $(stat -c %a "$state/keyring/supplier.ring") == 600 &&
+                $(find "$state" -mindepth 1 -maxdepth 1 -print | wc -l) -eq 2 &&
+                $(find "$state/keyring" -mindepth 1 -maxdepth 1 -print | wc -l) -eq 1 ]] || cleanup_rc=1
             if (( cleanup_rc == 0 )); then
+                rm -f -- "$state/keyring/supplier.ring" || cleanup_rc=1
+                rmdir -- "$state/keyring" || cleanup_rc=1
                 rm -f -- "$state/.env" || cleanup_rc=1
                 rmdir -- "$state" || cleanup_rc=1
             fi
