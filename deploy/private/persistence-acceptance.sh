@@ -41,7 +41,7 @@ cleanup_state() {
   [[ -f $envfile && ! -L $envfile ]] || { record 'LIFECYCLE_CLEANUP=FAILED_ENV'; return 1; }
   project=$(sed -n 's/^PRIVATE_PROJECT=//p' "$envfile")
   [[ $project =~ ^suanjie-private-[0-9a-f]{16}$ ]] || { record 'LIFECYCLE_CLEANUP=FAILED_PROJECT'; return 1; }
-  docker_local compose --env-file "$envfile" -p "$project" -f "$here/compose.yml" down --volumes --remove-orphans || return 1
+  compose_state "$state" "$here/compose.yml" down --volumes --remove-orphans || return 1
   lifecycle_project_resources_absent "$project" || { record 'LIFECYCLE_CLEANUP=FAILED_INVENTORY_OR_RESIDUE'; return 1; }
   rm -rf -- "$state"
   [[ ! -e $state ]] || return 1

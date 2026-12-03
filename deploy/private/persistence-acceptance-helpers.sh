@@ -82,5 +82,6 @@ compose_state() {
     printf '%s\n' 'Unexpected lifecycle project id.' >&2
     return 1
   }
-  docker_local compose --env-file "$state_dir/.env" -p "$project" -f "$compose_file" "$@"
+  PRIVATE_KEYRING_DIR="$state_dir/keyring" \
+    docker_local compose --env-file "$state_dir/.env" -p "$project" -f "$compose_file" "$@"
 }

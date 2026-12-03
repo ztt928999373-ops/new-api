@@ -10,8 +10,12 @@ mkdir -p "$root/state"
 printf 'PRIVATE_PROJECT=suanjie-private-0123456789abcdef\n' > "$root/state/.env"
 compose_file="$root/compose.yml"
 touch "$compose_file"
-docker_local() { printf '<%s>\n' "$@" > "$root/compose-args.txt"; }
+docker_local() {
+  printf 'PRIVATE_KEYRING_DIR=%s\n' "${PRIVATE_KEYRING_DIR:-}" > "$root/compose-env.txt"
+  printf '<%s>\n' "$@" > "$root/compose-args.txt"
+}
 compose_state "$root/state" "$compose_file" exec -T db sh -eu -c 'printf test' arg
+[[ $(<"$root/compose-env.txt") == "PRIVATE_KEYRING_DIR=$root/state/keyring" ]]
 expected_args=$(printf '%s\n' \
   '<compose>' \
   '<--env-file>' "<$root/state/.env>" \
