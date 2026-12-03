@@ -12,6 +12,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export default defineConfig(({ envMode }) => {
   const env = loadEnv({ mode: envMode, prefixes: ['VITE_'] })
+  const appVersion =
+    process.env.VITE_REACT_APP_VERSION ||
+    env.rawPublicVars.VITE_REACT_APP_VERSION ||
+    ''
   const serverUrl =
     process.env.VITE_REACT_APP_SERVER_URL ||
     env.rawPublicVars.VITE_REACT_APP_SERVER_URL ||
@@ -56,6 +60,7 @@ export default defineConfig(({ envMode }) => {
     },
     source: {
       define: {
+        __APP_VERSION__: JSON.stringify(appVersion),
         __SOURCE_REVISION__: JSON.stringify(
           readSourceRevision(path.resolve(__dirname, '..'))
         ),

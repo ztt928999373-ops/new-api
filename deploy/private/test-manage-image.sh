@@ -266,6 +266,9 @@ if ! env -u PRIVATE_KEYRING_BACKUP_KEY MOCK_RUNTIME_ID="$config" MOCK_DESCRIPTOR
 fi
 legacy_backup=$(find "$legacy_backup_state" -mindepth 1 -maxdepth 1 -type d -name 'backup-*' -print -quit)
 [[ -n $legacy_backup && $(wc -l < "$legacy_backup/versions.txt") == 5 && ! -e $legacy_backup/supplier.ring.enc ]]
+sed -i 's/^DEPLOY_TOOL_REVISION=.*/DEPLOY_TOOL_REVISION=853ce7c757ca8c8b25445db2dbd49b797be46db5/' "$legacy_backup/versions.txt"
+(cd "$legacy_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt > SHA256SUMS)
+chmod 600 "$legacy_backup/versions.txt" "$legacy_backup/SHA256SUMS"
 grep -Fq 'Backup complete:' "$tmp/legacy-backup.out"
 echo 'LEGACY_NO_KEYRING_BACKUP=PASS (legacy five-entry format, no keyring secret required)'
 missing_ring_state="$tmp/missing-ring-state"
@@ -289,7 +292,18 @@ fi
 [[ -f $legacy_restore_state/keyring/supplier.ring ]]
 grep -Fq 'Restore loaded into new volumes; app was not started.' "$tmp/legacy-restore.out"
 echo 'LEGACY_PRE_UPGRADE_RESTORE=PASS (empty keyring initialized, app remains stopped)'
-rm -rf -- "$legacy_backup_state" "$legacy_restore_state"
+sed -i 's/^APP_IMAGE_REF=.*/APP_IMAGE_REF=ghcr.io\/ztt928999373-ops\/suanjie-api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/' "$legacy_backup/versions.txt"
+(cd "$legacy_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt > SHA256SUMS)
+chmod 600 "$legacy_backup/versions.txt" "$legacy_backup/SHA256SUMS"
+legacy_bad_state="$tmp/legacy-unapproved-restore-state"
+if bash "$here/manage.sh" restore "$legacy_bad_state" "$legacy_backup" >"$tmp/legacy-bad-restore.out" 2>&1; then
+  echo 'LEGACY_UNAPPROVED_IMAGE=FAIL' >&2
+  exit 1
+fi
+grep -Fq 'Backup requires a current or specifically approved legacy deployment identity.' "$tmp/legacy-bad-restore.out"
+[[ ! -e $legacy_bad_state ]]
+echo 'LEGACY_UNAPPROVED_IMAGE=PASS (unapproved image rejected before state creation)'
+rm -rf -- "$legacy_backup_state" "$legacy_restore_state" "$legacy_backup" "$legacy_bad_state"
 
 restore_backup="$tmp/restore-backup"
 mkdir -m 700 -- "$restore_backup"

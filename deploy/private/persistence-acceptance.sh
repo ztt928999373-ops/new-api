@@ -6,6 +6,7 @@ export LC_ALL=C COMPOSE_DISABLE_ENV_FILE=1
 unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 
 readonly here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+readonly repo=$(git -C "$here" rev-parse --show-toplevel)
 readonly manager="$here/manage.sh"
 readonly pg_image=${1:?Missing pinned PostgreSQL image}
 readonly root=${2:?Missing lifecycle temp root}
@@ -13,6 +14,8 @@ readonly original="$root/original"
 readonly restored="$root/restored"
 readonly legacy="$root/legacy"
 readonly legacy_restored="$root/legacy-restored"
+readonly legacy_worktree="$root/legacy-worktree"
+readonly legacy_tool_revision=853ce7c757ca8c8b25445db2dbd49b797be46db5
 readonly app_port=39129
 readonly restore_port=39130
 readonly expected_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
@@ -53,6 +56,7 @@ finish() {
   cleanup_state "$restored" || cleanup_rc=1
   cleanup_state "$legacy" || cleanup_rc=1
   cleanup_state "$legacy_restored" || cleanup_rc=1
+  if [[ -e $legacy_worktree/.git ]]; then git -C "$repo" worktree remove --force "$legacy_worktree" || cleanup_rc=1; fi
   rm -f -- "$root/root-credentials.json" || cleanup_rc=1
   [[ ! -e $root/root-credentials.json ]] || cleanup_rc=1
   rm -f -- "$root/outer-age-key.txt" "$root/full-backup.tar.age" "$root/tampered-backup.tar.age" "$root/wrong-keyring-backup.key" "$root/tampered-keyring-backup.enc" || cleanup_rc=1
@@ -314,13 +318,29 @@ docker_local run --rm --network none --read-only --cap-drop ALL --security-opt n
   '
 record 'PERSISTENT_LOG_MAINTENANCE_30D_AND_200MIB=PASS (manual; not a continuous quota)'
 
-bash "$manager" init "$legacy" "$pg_image" 39131
-bash "$manager" start "$legacy"
-bash "$manager" stop-app "$legacy"
-rm -f -- "$legacy/keyring/supplier.ring"
-legacy_backup_output=$(bash "$manager" backup "$legacy")
+git -C "$repo" worktree add --quiet --detach "$legacy_worktree" "$legacy_tool_revision" || fail 'LEGACY_TOOL_WORKTREE=FAIL.'
+legacy_manager="$legacy_worktree/deploy/private/manage.sh"
+bash "$legacy_manager" import
+bash "$legacy_manager" init "$legacy" "$pg_image" 39131
+bash "$legacy_manager" start "$legacy"
+verify_private_runtime "$legacy" 39131
+for attempt in {1..60}; do
+  if curl --fail --silent --show-error http://127.0.0.1:39131/api/status > "$root/legacy-status.json"; then break; fi
+  (( attempt < 60 )) || fail 'Legacy app did not become healthy.'
+  sleep 2
+done
+run_root_acceptance "$legacy" initialize
+legacy_project=$(state_project "$legacy")
+legacy_credential_owner=$(stat -c '%u:%g' "$root/root-credentials.json")
+docker_local run --rm --network "${legacy_project}_edge" --user "$legacy_credential_owner" --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -v "$here/smoke.mjs:/fixture/smoke.mjs:ro" -v "$root/root-credentials.json:/credentials/root.json:ro" \
+  "$bun_image" bun /fixture/smoke.mjs create-legacy-state /credentials/root.json >/dev/null || fail 'LEGACY_SYNTHETIC_DATA_CREATE=FAIL.'
+bash "$legacy_manager" stop-app "$legacy"
+legacy_backup_output=$(bash "$legacy_manager" backup "$legacy")
 legacy_backup=$(sed -n 's/^Backup complete: \(.*\) (contains secrets; encrypt before transfer)$/\1/p' <<< "$legacy_backup_output")
 [[ -n $legacy_backup && $(wc -l < "$legacy_backup/versions.txt") == 5 && ! -e $legacy_backup/supplier.ring.enc ]] || fail 'LEGACY_BACKUP_FORMAT=FAIL.'
+grep -Fqx "SOURCE_REVISION=$expected_revision" "$legacy_backup/versions.txt" || fail 'LEGACY_BACKUP_SOURCE_IDENTITY=FAIL.'
+grep -Fqx "DEPLOY_TOOL_REVISION=$legacy_tool_revision" "$legacy_backup/versions.txt" || fail 'LEGACY_BACKUP_TOOL_IDENTITY=FAIL.'
 bash "$manager" restore "$legacy_restored" "$legacy_backup" 39132
 bash "$manager" start "$legacy_restored"
 for attempt in {1..60}; do
@@ -330,4 +350,8 @@ for attempt in {1..60}; do
 done
 jq -e '.success == true and .data.register_enabled == false' "$root/legacy-status.json" >/dev/null || fail 'LEGACY_EMPTY_KEYRING_RESTORE=FAIL.'
 [[ -f $legacy_restored/keyring/supplier.ring && $(stat -c %a "$legacy_restored/keyring") == 700 && $(stat -c %a "$legacy_restored/keyring/supplier.ring") == 600 ]] || fail 'LEGACY_KEYRING_INITIALIZATION=FAIL.'
-record 'LEGACY_NO_KEYRING_BACKUP_AND_CURRENT_VERSION_RESTORE=PASS'
+legacy_restored_owner=$(stat -c '%u:%g' "$root/root-credentials.json")
+docker_local run --rm --network "$(state_project "$legacy_restored")_edge" --user "$legacy_restored_owner" --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -v "$here/smoke.mjs:/fixture/smoke.mjs:ro" -v "$root/root-credentials.json:/credentials/root.json:ro" \
+  "$bun_image" bun /fixture/smoke.mjs verify-r3-legacy-restored /credentials/root.json >/dev/null || fail 'LEGACY_APP_DATA_UPGRADE=FAIL.'
+record 'LEGACY_OLD_TOOL_BACKUP_TO_CANDIDATE_IMAGE_UPGRADE=PASS'

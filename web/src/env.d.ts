@@ -24,3 +24,4 @@ declare module '@visactor/react-vchart' {
 
 // Stamped by Rsbuild from the actual clean checkout, not runtime environment.
 declare const __SOURCE_REVISION__: string
+declare const __APP_VERSION__: string

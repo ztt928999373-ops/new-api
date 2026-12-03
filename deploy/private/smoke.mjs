@@ -84,6 +84,46 @@ if (process.argv[2] === 'mock') {
     console.error('FAIL: ' + stage + '; credentials and response bodies are omitted.');
     process.exitCode = 1;
   }
+} else if (process.argv[2] === 'create-legacy-state') {
+  let stage = 'CREDENTIAL_FILE_READ';
+  try {
+    const credentials = JSON.parse(await readFile(process.argv[3], 'utf8'));
+    const bearer = await loginRoot(credentials.username, credentials.password, value => { stage = value; });
+    stage = 'LEGACY_CHANNEL_CREATE';
+    const channel = await request('/api/channel/', { bearer, body: { mode: 'single', channel: {
+      name: 'r3-legacy-channel', type: 8, status: 2, group: 'default', models: model,
+      base_url: 'http://127.0.0.1:9/v1', key: 'r3-legacy-synthetic-key-only',
+    } } });
+    requireCondition(channel.success === true);
+    stage = 'LEGACY_API_TOKEN_CREATE';
+    const token = await request('/api/token/', { bearer, body: {
+      name: 'r3-legacy-token', group: 'default', expired_time: -1,
+      remain_quota: 50000, unlimited_quota: false, model_limits_enabled: true, model_limits: model,
+    } });
+    requireCondition(token.success === true);
+    console.log('PASS: LEGACY_SYNTHETIC_CHANNEL_AND_TOKEN_CREATED (key omitted)');
+  } catch {
+    console.error(`FAIL: ${stage}; credentials and response bodies are omitted.`);
+    process.exitCode = 1;
+  }
+} else if (process.argv[2] === 'verify-r3-legacy-restored') {
+  let stage = 'CREDENTIAL_FILE_READ';
+  try {
+    const credentials = JSON.parse(await readFile(process.argv[3], 'utf8'));
+    const bearer = await loginRoot(credentials.username, credentials.password, value => { stage = value; });
+    stage = 'LEGACY_API_TOKEN';
+    const tokens = await request('/api/token/', { bearer });
+    const token = tokens.data?.items?.find(item => item.name === 'r3-legacy-token');
+    requireCondition(tokens.success === true && token?.remain_quota === 50000 && token.unlimited_quota === false);
+    stage = 'LEGACY_CHANNEL';
+    const channels = await request('/api/channel/search?keyword=r3-legacy-channel', { bearer });
+    const channel = channels.data?.items?.find(item => item.name === 'r3-legacy-channel');
+    requireCondition(channels.success === true && channel?.status === 2 && channel.models === model);
+    console.log('PASS: LEGACY_ADMIN_TOKEN_BALANCE_AND_DISABLED_CHANNEL_RESTORED');
+  } catch {
+    console.error(`FAIL: ${stage}; credentials and response bodies are omitted.`);
+    process.exitCode = 1;
+  }
 } else if (process.argv[2] === 'verify') {
   let stage = 'status';
   try {

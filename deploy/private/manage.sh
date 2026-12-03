@@ -9,6 +9,8 @@ repo=$(git -C "$here" rev-parse --show-toplevel)
 revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
 image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c'
 config_digest='sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5'
+legacy_source_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
+legacy_tool_revision=853ce7c757ca8c8b25445db2dbd49b797be46db5
 manifest_digest=${image##*@}
 tool_revision=$(git -C "$repo" rev-parse HEAD)
 source_url=https://github.com/ztt928999373-ops/new-api
@@ -289,11 +291,23 @@ case $action in
         version_count=$(wc -l < "$backup/versions.txt")
         [[ $version_count == 5 || $version_count == 7 ]] || die 'Backup version manifest has an invalid line count.'
         mapfile -t backup_version_lines < "$backup/versions.txt"
-        [[ ${backup_version_lines[0]} == "SOURCE_REVISION=$revision" &&
-           ${backup_version_lines[1]} == "APP_IMAGE_REF=$image" &&
-           ${backup_version_lines[2]} =~ ^DEPLOY_TOOL_REVISION=[0-9a-f]{40}$ &&
-           ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
-           ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]] || die 'Backup requires valid original source, image, database and runtime identities.'
+        legacy_backup=false
+        if [[ $version_count == 5 &&
+              ${backup_version_lines[0]} == "SOURCE_REVISION=$legacy_source_revision" &&
+              ${backup_version_lines[1]} == "APP_IMAGE_REF=$image" &&
+              ${backup_version_lines[2]} == "DEPLOY_TOOL_REVISION=$legacy_tool_revision" &&
+              ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
+              ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]]; then
+            legacy_backup=true
+        elif [[ ${backup_version_lines[0]} == "SOURCE_REVISION=$revision" &&
+                ${backup_version_lines[1]} == "APP_IMAGE_REF=$image" &&
+                ${backup_version_lines[2]} =~ ^DEPLOY_TOOL_REVISION=[0-9a-f]{40}$ &&
+                ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
+                ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]]; then
+            legacy_backup=false
+        else
+            die 'Backup requires a current or specifically approved legacy deployment identity.'
+        fi
         if [[ $version_count == 7 ]]; then
             [[ ${backup_version_lines[5]} == 'KEYRING_BACKUP_FORMAT=1' &&
                ${backup_version_lines[6]} == "APP_CONFIG_DIGEST=$config_digest" ]] || die 'Backup keyring or application config identity is invalid.'
