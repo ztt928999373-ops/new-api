@@ -8,9 +8,10 @@ const (
 	BillingUsageSourceOAIChat        = "oai_chat"
 	BillingUsageSourceOAIResponses   = "oai_responses"
 
-	BillingUsageSemanticAnthropic = "anthropic"
-	BillingUsageSemanticGemini    = "gemini"
-	BillingUsageSemanticOpenAI    = "openai"
+	BillingUsageSemanticAnthropic       = "anthropic"
+	BillingUsageSemanticGemini          = "gemini"
+	BillingUsageSemanticOpenAI          = "openai"
+	BillingUsageSemanticBailianQwen4Max = "bailian_qwen4_max"
 )
 
 type BillingUsage struct {

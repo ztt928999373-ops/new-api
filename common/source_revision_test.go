@@ -27,3 +27,13 @@ func TestSourceRevisionRequiresCleanCompilerVCSData(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildSourceRevisionUsesValidatedBuildInjection(t *testing.T) {
+	revision := strings.Repeat("b", 40)
+	previous := sourceRevision
+	t.Cleanup(func() { sourceRevision = previous })
+	sourceRevision = revision
+	require.Equal(t, revision, BuildSourceRevision())
+	sourceRevision = "not-a-revision"
+	require.NotEqual(t, "not-a-revision", BuildSourceRevision())
+}

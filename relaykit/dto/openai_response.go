@@ -275,15 +275,17 @@ type InputTokenDetails struct {
 	ImageTokens             int                     `json:"image_tokens"`
 }
 
-// CacheWriteTokenDetails is OpenAI's split of cache writes by lifetime. The
-// two counts do not overlap and sum to cache_write_tokens.
+// CacheWriteTokenDetails carries provider-reported cache-write lifetime splits.
+// Reported counts are subsets of cache_write_tokens and do not overlap.
 type CacheWriteTokenDetails struct {
 	TTL30mTokens int `json:"ttl_30m_tokens"`
 	TTL12hTokens int `json:"ttl_12h_tokens"`
+	TTL5mTokens  int `json:"ttl_5m_tokens"`
+	TTL1hTokens  int `json:"ttl_1h_tokens"`
 }
 
 func (d *CacheWriteTokenDetails) HasTokens() bool {
-	return d != nil && (d.TTL30mTokens != 0 || d.TTL12hTokens != 0)
+	return d != nil && (d.TTL30mTokens != 0 || d.TTL12hTokens != 0 || d.TTL5mTokens != 0 || d.TTL1hTokens != 0)
 }
 
 // CachedTokenDetails describes subsets of cached_tokens. Pointers distinguish
@@ -345,6 +347,20 @@ func (d InputTokenDetails) CacheWrite12hTokens() int {
 		return 0
 	}
 	return min(max(d.CacheWriteTokensDetails.TTL12hTokens, 0), d.CacheCreationTokensTotal())
+}
+
+func (d InputTokenDetails) CacheWrite1hTokens() int {
+	if d.CacheWriteTokensDetails == nil {
+		return 0
+	}
+	return min(max(d.CacheWriteTokensDetails.TTL1hTokens, 0), d.CacheCreationTokensTotal())
+}
+
+func (d InputTokenDetails) CacheWrite5mTokens() int {
+	if d.CacheWriteTokensDetails == nil {
+		return 0
+	}
+	return min(max(d.CacheWriteTokensDetails.TTL5mTokens, 0), d.CacheCreationTokensTotal())
 }
 
 type OutputTokenDetails struct {

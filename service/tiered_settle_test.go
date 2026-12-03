@@ -724,6 +724,39 @@ func TestBuildTieredTokenParams_GPT_WithCache(t *testing.T) {
 	}
 }
 
+func TestBuildTieredTokenParamsBailianQwen4CacheWriteLifetimes(t *testing.T) {
+	usage := &dto.Usage{
+		PromptTokens:  1_000_000,
+		UsageSemantic: dto.BillingUsageSemanticBailianQwen4Max,
+		PromptTokensDetails: dto.InputTokenDetails{
+			CacheWriteTokens: 600_000,
+			CacheWriteTokensDetails: &dto.CacheWriteTokenDetails{
+				TTL5mTokens: 300_000,
+				TTL1hTokens: 300_000,
+			},
+		},
+	}
+	for _, tc := range []struct {
+		name     string
+		usedVars map[string]bool
+		wantP    float64
+		wantCC   float64
+		wantCC1h float64
+	}{
+		{"both cache prices", map[string]bool{"cc": true, "cc1h": true}, 400_000, 300_000, 300_000},
+		{"short cache price only", map[string]bool{"cc": true}, 400_000, 780_000, 0},
+		{"long cache price only", map[string]bool{"cc1h": true}, 700_000, 0, 300_000},
+		{"no cache prices", map[string]bool{}, 1_000_000, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := BuildTieredTokenParams(usage, false, tc.usedVars)
+			assert.Equal(t, tc.wantP, params.P)
+			assert.Equal(t, tc.wantCC, params.CC)
+			assert.Equal(t, tc.wantCC1h, params.CC1h)
+		})
+	}
+}
+
 func TestBuildTieredTokenParams_GPT_NoCacheVar(t *testing.T) {
 	usage := &dto.Usage{
 		PromptTokens:     1000,

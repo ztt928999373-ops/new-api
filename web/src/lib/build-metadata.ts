@@ -62,6 +62,9 @@ declare global {
 }
 
 function readEnvRevision(): string | undefined {
+  if (typeof __APP_VERSION__ === 'string' && __APP_VERSION__.length > 0) {
+    return __APP_VERSION__
+  }
   try {
     const env = (
       import.meta as unknown as { env?: Record<string, string | undefined> }

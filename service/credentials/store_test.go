@@ -121,6 +121,40 @@ func TestStoreDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func TestR3PostgresContainerManagedCredentialDecryptAndRotate(t *testing.T) {
+	dsn := os.Getenv("DEPLOY_R3_DATABASE_URL")
+	keyringDir := os.Getenv("DEPLOY_R3_KEYRING_DIR")
+	if dsn == "" || keyringDir == "" {
+		t.Skip("requires the isolated DEPLOY-06B-R3 PostgreSQL container and mounted keyring")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	provider, err := credentialcrypto.NewLocalFileKeyProvider(filepath.Join(keyringDir, "supplier.ring"))
+	require.NoError(t, err)
+	store := &Store{DB: db, Environment: "production", ProviderID: "local-production", Provider: provider}
+	var head Head
+	require.NoError(t, db.Where("provider = ? AND credential_type = ? AND status = ?", "bailian", "api_key", "active").Last(&head).Error)
+	require.NotEmpty(t, head.ID)
+	verify := func() {
+		record, getErr := store.GetForUse(context.Background(), head.ID, uint64(head.CurrentVersion))
+		require.NoError(t, getErr)
+		plaintext, openErr := credentialcrypto.Open(context.Background(), provider, record.Envelope.ProviderID, record.Identity, record.Envelope)
+		require.NoError(t, openErr)
+		require.Equal(t, "r3-synthetic-only-not-a-provider-key", string(plaintext))
+		clear(plaintext)
+	}
+	verify()
+	oldVersion, err := provider.GetKeyVersion(context.Background())
+	require.NoError(t, err)
+	newVersion, err := provider.RotateKEK(context.Background())
+	require.NoError(t, err)
+	require.NotEqual(t, oldVersion, newVersion)
+	verify()
+}
+
 // Only fresh, explicitly provisioned local synthetic engines are accepted.
 func syntheticCredentialDialect(t *testing.T, kind, path string) gorm.Dialector {
 	t.Helper()

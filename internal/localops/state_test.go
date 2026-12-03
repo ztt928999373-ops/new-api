@@ -3,6 +3,7 @@ package localops
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -42,6 +43,10 @@ func TestLocalInstallBackupRestore(t *testing.T) {
 	require.NoError(t, err)
 	store := &credentials.Store{DB: db, Environment: "test", ProviderID: "local-test", Provider: p}
 	actor := credentials.Principal{TenantID: "default", UserID: "synthetic-operator", PlatformOperator: true}
+	admin := model.User{Id: 7001, Username: "synthetic-admin", Password: "synthetic-password-hash", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Quota: 4200, UsedQuota: 17}
+	require.NoError(t, db.Create(&admin).Error)
+	apiToken := model.Token{Id: 7002, UserId: admin.Id, Key: "sk-synthetic-migration-token", Status: common.TokenStatusEnabled, Name: "migration-check", RemainQuota: 3100, UsedQuota: 23, Group: "default"}
+	require.NoError(t, db.Create(&apiToken).Error)
 	active, err := store.Create(context.Background(), actor, true, "openai", "api_key", "relay", []byte("synthetic-recovery-active"))
 	require.NoError(t, err)
 	revoked, err := store.Create(context.Background(), actor, true, "openai", "api_key", "relay", []byte("synthetic-recovery-revoked"))
@@ -98,6 +103,16 @@ func TestLocalInstallBackupRestore(t *testing.T) {
 	require.NoError(t, err)
 	defer closeRestored()
 	require.True(t, restoredDB.Migrator().HasTable(&model.LoginEncryptionKey{}), "staged upgrade recreates additive table")
+	var restoredAdmin model.User
+	require.NoError(t, restoredDB.First(&restoredAdmin, admin.Id).Error)
+	require.Equal(t, admin.Username, restoredAdmin.Username)
+	require.Equal(t, admin.Quota, restoredAdmin.Quota)
+	require.Equal(t, admin.UsedQuota, restoredAdmin.UsedQuota)
+	var restoredToken model.Token
+	require.NoError(t, restoredDB.First(&restoredToken, apiToken.Id).Error)
+	require.Equal(t, apiToken.Key, restoredToken.Key)
+	require.Equal(t, apiToken.RemainQuota, restoredToken.RemainQuota)
+	require.Equal(t, apiToken.UsedQuota, restoredToken.UsedQuota)
 	restoredStore := &credentials.Store{DB: restoredDB, Environment: "test", ProviderID: "local-test", Provider: recovered}
 	resolver := &credentials.Resolver{Environment: "test", Repository: restoredStore, Providers: map[string]credentialcrypto.KeyProvider{"local-test": recovered}, Audit: restoredStore}
 	require.NoError(t, resolver.WithCredential(context.Background(), actor, active.ID, 1, "relay", func(secret []byte) error { require.Equal(t, "synthetic-recovery-active", string(secret)); return nil }))
@@ -125,6 +140,89 @@ func TestLocalInstallBackupRestore(t *testing.T) {
 	// A fresh post-restore write and second backup are safe with the new KEK.
 	_, err = restoredStore.Create(context.Background(), actor, true, "openai", "api_key", "relay", []byte("synthetic-post-restore"))
 	require.NoError(t, err)
+}
+
+func TestDeploymentKeyringCommandsInitializeCheckAndRotate(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "credential-keyring")
+	require.NoError(t, credentialcrypto.InitializeLocalDirectory(state))
+	_, _, err := Dispatch([]string{"new-api", "keyring-init", "--state", state})
+	require.NoError(t, err)
+	_, _, err = Dispatch([]string{"new-api", "keyring-check", "--state", state})
+	require.NoError(t, err)
+	_, _, err = Dispatch([]string{"new-api", "keyring-init", "--state", state})
+	require.Error(t, err, "initialization must not replace an existing keyring")
+
+	path := filepath.Join(state, "supplier.ring")
+	provider, err := credentialcrypto.NewLocalFileKeyProvider(path)
+	require.NoError(t, err)
+	identity := credentialcrypto.Identity{Environment: "production", TenantID: "default", OwnerType: "platform", OwnerID: "operator", CredentialID: "synthetic-credential", Provider: "bailian", CredentialType: "api_key", Purpose: "relay", Version: 1}
+	envelope, err := credentialcrypto.Seal(context.Background(), provider, "local-production", identity, []byte("synthetic-api-key"))
+	require.NoError(t, err)
+	_, _, err = Dispatch([]string{"new-api", "keyring-rotate", "--state", state})
+	require.NoError(t, err)
+	provider, err = credentialcrypto.NewLocalFileKeyProvider(path)
+	require.NoError(t, err)
+	plaintext, err := credentialcrypto.Open(context.Background(), provider, "local-production", identity, envelope)
+	require.NoError(t, err)
+	require.Equal(t, "synthetic-api-key", string(plaintext))
+	clear(plaintext)
+
+	backupDir := filepath.Join(t.TempDir(), "keyring-backups")
+	require.NoError(t, credentialcrypto.InitializeLocalDirectory(backupDir))
+	backupFile := filepath.Join(backupDir, "supplier.ring")
+	backupKeyDir := filepath.Join(t.TempDir(), "backup-key")
+	require.NoError(t, credentialcrypto.InitializeLocalDirectory(backupKeyDir))
+	backupKey := filepath.Join(backupKeyDir, "key")
+	require.NoError(t, os.WriteFile(backupKey, []byte("0123456789abcdef0123456789abcdef"), 0600))
+	_, _, err = Dispatch([]string{"new-api", "keyring-backup", "--state", state, "--key-backup", backupFile, "--key-file", backupKey})
+	require.NoError(t, err)
+	encoded, err := os.ReadFile(backupFile)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(encoded, keyringBackupHeader))
+	require.NotContains(t, string(encoded), "synthetic-api-key", "backup must not contain plaintext credential material")
+
+	restoredDir := filepath.Join(t.TempDir(), "restored-keyring")
+	require.NoError(t, credentialcrypto.InitializeLocalDirectory(restoredDir))
+	_, _, err = Dispatch([]string{"new-api", "keyring-restore", "--state", restoredDir, "--key-backup", backupFile, "--key-file", backupKey})
+	require.NoError(t, err)
+	restored, err := credentialcrypto.NewLocalFileKeyProvider(filepath.Join(restoredDir, "supplier.ring"))
+	require.NoError(t, err)
+	plaintext, err = credentialcrypto.Open(context.Background(), restored, "local-production", identity, envelope)
+	require.NoError(t, err)
+	require.Equal(t, "synthetic-api-key", string(plaintext))
+	clear(plaintext)
+	_, _, err = Dispatch([]string{"new-api", "keyring-backup", "--state", state, "--key-backup", filepath.Join(state, "nested.ring"), "--key-file", backupKey})
+	require.Error(t, err, "keyring backups must be stored separately from active state")
+
+	wrongKey := filepath.Join(backupKeyDir, "wrong")
+	require.NoError(t, os.WriteFile(wrongKey, []byte("abcdef0123456789abcdef0123456789"), 0600))
+	wrongRestore := filepath.Join(t.TempDir(), "wrong-restore")
+	require.NoError(t, credentialcrypto.InitializeLocalDirectory(wrongRestore))
+	_, _, err = Dispatch([]string{"new-api", "keyring-restore", "--state", wrongRestore, "--key-backup", backupFile, "--key-file", wrongKey})
+	require.Error(t, err, "wrong encryption key must fail closed")
+	_, err = os.Stat(filepath.Join(wrongRestore, "supplier.ring"))
+	require.True(t, os.IsNotExist(err), "failed restore must not leave a keyring")
+
+	tampered := filepath.Join(backupDir, "tampered.ring")
+	require.NoError(t, os.WriteFile(tampered, append([]byte(nil), encoded...), 0600))
+	encoded[len(encoded)-1] ^= 1
+	require.NoError(t, os.WriteFile(tampered, encoded, 0600))
+	tamperedRestore := filepath.Join(t.TempDir(), "tampered-restore")
+	require.NoError(t, credentialcrypto.InitializeLocalDirectory(tamperedRestore))
+	_, _, err = Dispatch([]string{"new-api", "keyring-restore", "--state", tamperedRestore, "--key-backup", tampered, "--key-file", backupKey})
+	require.Error(t, err, "tampered ciphertext must fail authentication")
+	unsupported := filepath.Join(backupDir, "unsupported.ring")
+	encoded[7] = 2
+	require.NoError(t, os.WriteFile(unsupported, encoded, 0600))
+	unsupportedRestore := filepath.Join(t.TempDir(), "unsupported-restore")
+	require.NoError(t, credentialcrypto.InitializeLocalDirectory(unsupportedRestore))
+	_, _, err = Dispatch([]string{"new-api", "keyring-restore", "--state", unsupportedRestore, "--key-backup", unsupported, "--key-file", backupKey})
+	require.Error(t, err, "unknown keyring backup format must fail closed")
+
+	missing := filepath.Join(t.TempDir(), "missing")
+	require.NoError(t, credentialcrypto.InitializeLocalDirectory(missing))
+	_, _, err = Dispatch([]string{"new-api", "keyring-check", "--state", missing})
+	require.Error(t, err)
 }
 
 func TestRecoveryFaultsNeverPublishOrOverwrite(t *testing.T) {

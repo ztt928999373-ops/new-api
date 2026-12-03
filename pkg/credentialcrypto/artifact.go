@@ -31,17 +31,7 @@ func CreatePrivateArtifact(path string) (*os.File, error) {
 // SnapshotTo copies a ring under its writer lock to a NEW private backup file.
 // A restored snapshot must rotate its active KEK before any new encryption.
 func (p *LocalFileKeyProvider) SnapshotTo(path string) error {
-	unlock, err := p.lock()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	r, err := p.load()
-	if err != nil {
-		return err
-	}
-	defer clearRing(r)
-	b, err := common.Marshal(r)
+	b, err := p.SnapshotBytes()
 	if err != nil {
 		return err
 	}
@@ -59,4 +49,24 @@ func (p *LocalFileKeyProvider) SnapshotTo(path string) error {
 		return ErrUnavailable
 	}
 	return nil
+}
+
+// SnapshotBytes returns a validated ring snapshot for an operator-controlled
+// encrypted backup. Callers must clear the returned bytes.
+func (p *LocalFileKeyProvider) SnapshotBytes() ([]byte, error) {
+	unlock, err := p.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	r, err := p.load()
+	if err != nil {
+		return nil, err
+	}
+	defer clearRing(r)
+	b, err := common.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
 }
