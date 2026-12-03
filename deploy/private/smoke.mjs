@@ -46,6 +46,44 @@ if (process.argv[2] === 'mock') {
     console.error(`FAIL: ${stage}; credentials and response bodies are omitted.`);
     process.exitCode = 1;
   }
+} else if (process.argv[2] === 'create-managed-bailian') {
+  let stage = 'CREDENTIAL_FILE_READ';
+  try {
+    const credentials = JSON.parse(await readFile(process.argv[3], 'utf8'));
+    const bearer = await loginRoot(credentials.username, credentials.password, value => { stage = value; });
+    stage = 'MANAGED_BAILIAN_CHANNEL_CREATE';
+    const result = await requestWithStatus('/api/channel/bailian-integration', {
+      bearer,
+      body: { name: 'r3-synthetic-bailian', model: 'qwen4-max', key: 'r3-synthetic-only-not-a-provider-key' },
+    });
+    requireCondition(result.status === 200 && result.body.success === true && Number.isSafeInteger(result.body.data?.id));
+    requireCondition(!JSON.stringify(result.body).includes('r3-synthetic-only-not-a-provider-key'));
+    stage = 'PERSISTENCE_TOKEN_CREATE';
+    const token = await requestWithStatus('/api/token/', { bearer, body: {
+      name: 'r3-persistence-token', group: 'default', expired_time: -1,
+      remain_quota: 50000, unlimited_quota: false, model_limits_enabled: true, model_limits: 'qwen4-max',
+    } });
+    requireCondition(token.status === 200 && token.body.success === true);
+    console.log('PASS: MANAGED_BAILIAN_CHANNEL_CREATED id=' + result.body.data.id);
+    console.log('PASS: PERSISTENCE_API_TOKEN_CREATED (secret omitted)');
+  } catch {
+    console.error('FAIL: ' + stage + '; credentials and response bodies are omitted.');
+    process.exitCode = 1;
+  }
+} else if (process.argv[2] === 'verify-r3-restored') {
+  let stage = 'CREDENTIAL_FILE_READ';
+  try {
+    const credentials = JSON.parse(await readFile(process.argv[3], 'utf8'));
+    const bearer = await loginRoot(credentials.username, credentials.password, value => { stage = value; });
+    stage = 'RESTORED_API_TOKEN';
+    const tokens = await request('/api/token/', { bearer });
+    const token = tokens.data?.items?.find(item => item.name === 'r3-persistence-token');
+    requireCondition(tokens.success === true && token?.remain_quota === 50000 && token.unlimited_quota === false);
+    console.log('PASS: RESTORED_ADMIN_AND_API_TOKEN_BALANCE');
+  } catch {
+    console.error('FAIL: ' + stage + '; credentials and response bodies are omitted.');
+    process.exitCode = 1;
+  }
 } else if (process.argv[2] === 'verify') {
   let stage = 'status';
   try {

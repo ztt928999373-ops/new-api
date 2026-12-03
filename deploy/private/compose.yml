@@ -37,9 +37,9 @@ services:
     volumes:
       - app-data:/data
       - type: bind
-        source: ${PRIVATE_KEYRING_FILE:?Missing private supplier keyring}
-        target: /run/credentials/supplier.ring
-        read_only: true
+        source: ${PRIVATE_KEYRING_DIR:?Missing private supplier keyring directory}
+        target: /run/credentials
+        read_only: false
         bind:
           create_host_path: false
     networks: [database, edge]

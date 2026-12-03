@@ -47,13 +47,15 @@ func TestDoRequestReturnsUpstreamRedirectWithoutFollowing(t *testing.T) {
 			var sourceRequests atomic.Int32
 			type sourceResult struct {
 				body []byte
+				authorization string
 				err  error
 			}
 			sourceResultCh := make(chan sourceResult, 1)
+			const syntheticCredential = "Bearer synthetic-managed-credential"
 			source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				sourceRequests.Add(1)
 				body, err := io.ReadAll(r.Body)
-				sourceResultCh <- sourceResult{body: body, err: err}
+				sourceResultCh <- sourceResult{body: body, authorization: r.Header.Get("Authorization"), err: err}
 				w.Header().Set("Location", target.URL+"/redirect-target")
 				w.WriteHeader(statusCode)
 				_, _ = io.WriteString(w, responseBody)
@@ -66,6 +68,7 @@ func TestDoRequestReturnsUpstreamRedirectWithoutFollowing(t *testing.T) {
 
 			req, err := http.NewRequest(http.MethodPost, source.URL, bytes.NewReader([]byte("request body")))
 			require.NoError(t, err)
+			req.Header.Set("Authorization", syntheticCredential)
 			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
 			testchannel.Bind(t, info)
 
@@ -81,6 +84,7 @@ func TestDoRequestReturnsUpstreamRedirectWithoutFollowing(t *testing.T) {
 			assert.Equal(t, target.URL+"/redirect-target", resp.Header.Get("Location"))
 			assert.Equal(t, responseBody, string(body))
 			assert.Equal(t, []byte("request body"), gotSource.body)
+			assert.Equal(t, syntheticCredential, gotSource.authorization)
 			assert.EqualValues(t, 1, sourceRequests.Load())
 			assert.Zero(t, targetRequests.Load())
 		})

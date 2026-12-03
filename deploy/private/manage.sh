@@ -184,9 +184,10 @@ validate_plan() {
         permissions=$(stat -c %a "$here/$path")
         (( 8#$permissions & 4 )) || die "Non-secret container asset must be readable by its container user: $path"
     done
-    [[ -f $PRIVATE_KEYRING_FILE && ! -L $PRIVATE_KEYRING_FILE && -O $PRIVATE_KEYRING_FILE && $(stat -c %a "$PRIVATE_KEYRING_FILE") == 600 ]] || die 'Supplier keyring must be an owner-only regular file (0600).'
+    [[ -d $PRIVATE_KEYRING_DIR && ! -L $PRIVATE_KEYRING_DIR && -O $PRIVATE_KEYRING_DIR && $(stat -c %a "$PRIVATE_KEYRING_DIR") == 700 &&
+       -f $PRIVATE_KEYRING_DIR/supplier.ring && ! -L $PRIVATE_KEYRING_DIR/supplier.ring && -O $PRIVATE_KEYRING_DIR/supplier.ring && $(stat -c %a "$PRIVATE_KEYRING_DIR/supplier.ring") == 600 ]] || die 'Supplier keyring directory/file permissions must be 0700/0600.'
     # Render only into the local verifier; never print the interpolated plan.
-    compose config --format json | jq -e --arg mode "$mode" --arg keyring "$PRIVATE_KEYRING_FILE" --arg bailian "$bailian_base_url" '
+    compose config --format json | jq -e --arg mode "$mode" --arg keyring "$PRIVATE_KEYRING_DIR" --arg bailian "$bailian_base_url" '
         .networks.database.internal == true and
         .networks.database.driver_opts["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated" and
         (.services.db.networks | keys) == ["database"] and
@@ -194,7 +195,10 @@ validate_plan() {
         .services.app.environment.SUPPLIER_CREDENTIAL_KEYRING_PATH == "/run/credentials/supplier.ring" and
         .services.app.environment.SUPPLIER_CREDENTIAL_ENVIRONMENT == "production" and
         .services.app.environment.BAILIAN_BASE_URL == $bailian and
-        (.services.app.volumes | any(.type == "bind" and .source == $keyring and .target == "/run/credentials/supplier.ring" and .read_only == true)) and
+        .services.app.read_only == true and
+        .services.app.cap_drop == ["ALL"] and
+        (.services.app.security_opt | any(. == "no-new-privileges:true")) and
+        (.services.app.volumes | any(.type == "bind" and .source == $keyring and .target == "/run/credentials" and .read_only == false)) and
         .services.app.environment.REDIS_CONN_STRING == "" and
         .services.app.environment.BATCH_UPDATE_ENABLED == "false" and
         .services.app.environment.SESSION_COOKIE_SECURE == "false" and
@@ -311,8 +315,8 @@ case $action in
     *) [[ $# == 2 ]] || die 'Expected only the private state path.' ;;
 esac
 [[ -d $state && ! -L $state && -O $state && $(stat -c %a "$state") == 700 ]] || die 'State must be an owner-only directory (0700).'
-PRIVATE_KEYRING_FILE="$state/keyring/supplier.ring"
-export PRIVATE_KEYRING_FILE
+PRIVATE_KEYRING_DIR="$state/keyring"
+export PRIVATE_KEYRING_DIR
 if [[ $action == restore ]]; then
 	if [[ ${version_count:-0} == 7 ]]; then
 		run_keyring_backup restore "$state/keyring" "$backup"
@@ -428,7 +432,8 @@ case $action in
         [[ $app_image_id == "$runtime_image_id" ]] || die 'Stopped app and approved image digest differ.'
         check_pg17
         if [[ -e $state/keyring/supplier.ring || -L $state/keyring/supplier.ring ]]; then
-            [[ -f $state/keyring/supplier.ring && ! -L $state/keyring/supplier.ring && -O $state/keyring/supplier.ring && $(stat -c %a "$state/keyring/supplier.ring") == 600 ]] || die 'Supplier keyring permissions are invalid.'
+            [[ -d $state/keyring && ! -L $state/keyring && -O $state/keyring && $(stat -c %a "$state/keyring") == 700 &&
+               -f $state/keyring/supplier.ring && ! -L $state/keyring/supplier.ring && -O $state/keyring/supplier.ring && $(stat -c %a "$state/keyring/supplier.ring") == 600 ]] || die 'Supplier keyring permissions are invalid.'
         else
             ensure_legacy_state_has_no_managed_credentials
         fi

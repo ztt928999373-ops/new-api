@@ -1,0 +1,170 @@
+name: DEPLOY-06B-R3 isolated candidate acceptance
+run-name: DEPLOY-06B-R3 ${{github.sha}}
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [product/v1]
+permissions:
+  contents: read
+concurrency:
+  group: deploy-06b-r3-${{github.event.pull_request.number}}
+  cancel-in-progress: false
+jobs:
+  candidate:
+    if: github.repository == 'ztt928999373-ops/new-api' && github.event.pull_request.number == 71
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      POSTGRES_IMAGE: docker.io/library/postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
+      CANDIDATE_SHA: unknown
+      CANDIDATE_SHA: unknown
+      EVIDENCE: ${{runner.temp}}/deploy-06b-r3
+    steps:
+      - name: Checkout candidate source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{github.event.pull_request.head.sha}}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve exact PR head source SHA
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          CANDIDATE_SHA=$(git rev-parse HEAD)
+          [[ "$CANDIDATE_SHA" == "${{github.event.pull_request.head.sha}}" ]]
+          echo "CANDIDATE_SHA=$CANDIDATE_SHA" >> "$GITHUB_ENV"
+
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+
+      - name: Build frontend version fixture
+        working-directory: web
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bun install --frozen-lockfile
+          SOURCE_REVISION="$CANDIDATE_SHA" VITE_REACT_APP_VERSION="commit-$CANDIDATE_SHA" bun run build
+          grep -R -Fq "commit-$CANDIDATE_SHA" dist
+
+      - name: Run Linux deployment helper regressions
+        shell: bash
+        run: bash deploy/private/test-manage-image.sh
+
+      - name: Build local candidate OCI image and verifier
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -m 700 -p "$EVIDENCE"
+          printf '%s\n' "CANDIDATE_SOURCE_SHA=$CANDIDATE_SHA" 'IMAGE_IMPORT=NOT_RUN' 'SMOKE_ACCEPTANCE=NOT_RUN' 'POSTGRES_LIFECYCLE=NOT_RUN' 'KEYRING_BACKUP_RESTORE=NOT_RUN' 'LEGACY_BACKUP_FORMAT_COMPAT=NOT_RUN' 'RESOURCE_CLEANUP=NOT_RUN' 'HOST_INSTALLATION_ROLLBACK=NOT_RUN' > "$EVIDENCE/report.txt"
+          docker run -d --rm --name suanjie-r3-local-registry -p 127.0.0.1:5000:5000 registry:2
+          for attempt in {1..30}; do curl --fail --silent http://127.0.0.1:5000/v2/ >/dev/null && break; (( attempt < 30 )) || exit 1; sleep 1; done
+          docker build --pull --platform linux/amd64 --build-arg SOURCE_REVISION="$CANDIDATE_SHA" \
+            --label "org.opencontainers.image.revision=$CANDIDATE_SHA" \
+            --label 'org.opencontainers.image.source=https://github.com/ztt928999373-ops/new-api' \
+            --label 'org.opencontainers.image.licenses=AGPL-3.0-only' \
+            --label "org.opencontainers.image.version=commit-$CANDIDATE_SHA" \
+            -t "localhost:5000/suanjie-api:r3-$CANDIDATE_SHA" .
+          docker build --pull --platform linux/amd64 -f deploy/private/r3-credential-test.Dockerfile -t "suanjie-r3-credential-test:$CANDIDATE_SHA" .
+          docker push "localhost:5000/suanjie-api:r3-$CANDIDATE_SHA"
+          manifest=$(curl --fail --silent --show-error -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' "http://127.0.0.1:5000/v2/suanjie-api/manifests/r3-$CANDIDATE_SHA")
+          manifest_digest="sha256:$(printf '%s' "$manifest" | sha256sum | cut -d ' ' -f1)"
+          config_digest=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<<"$manifest")
+          image_ref="localhost:5000/suanjie-api@$manifest_digest"
+          printf '%s\n' "CANDIDATE_MANIFEST_DIGEST=$manifest_digest" "CANDIDATE_CONFIG_DIGEST=$config_digest" >> "$EVIDENCE/report.txt"
+          docker pull --platform linux/amd64 "$image_ref"
+          sed -i "s|^revision=.*|revision=$CANDIDATE_SHA|" deploy/private/manage.sh
+          sed -i "s|^image=.*|image='$image_ref'|" deploy/private/manage.sh
+          sed -i "s|^config_digest=.*|config_digest='$config_digest'|" deploy/private/manage.sh
+          sed -i "0,/^    image: /s|^    image: .*|    image: $image_ref|" deploy/private/compose.yml
+          sed -i "s|^readonly expected_revision=.*|readonly expected_revision=$CANDIDATE_SHA|" deploy/private/persistence-acceptance.sh
+          grep -Fqx "    image: $image_ref" deploy/private/compose.yml
+          grep -Fq 'PRIVATE_POSTGRES_IMAGE' deploy/private/compose.yml
+          grep -Fqx "readonly expected_revision=$CANDIDATE_SHA" deploy/private/persistence-acceptance.sh
+          printf '%s\n' 'CANDIDATE_IMAGE_BUILD_AND_LOCAL_REGISTRY_PIN=PASS' >> "$EVIDENCE/report.txt"
+
+      - name: Install age and create synthetic keyring backup key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+          sudo install -d -m 700 -o root -g root "$EVIDENCE/smoke-state" "$EVIDENCE/key-material" "$RUNNER_TEMP/deploy-01c"
+          sudo openssl rand -out "$EVIDENCE/key-material/keyring-backup.key" 32
+          sudo chmod 600 "$EVIDENCE/key-material/keyring-backup.key"
+
+      - name: Import and execute actual Compose and PostgreSQL lifecycle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          report="$EVIDENCE/report.txt"
+          if sudo env PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/manage.sh import > "$EVIDENCE/import.log" 2>&1; then sed -i 's/^IMAGE_IMPORT=NOT_RUN$/IMAGE_IMPORT=PASS/' "$report"; else sed -i 's/^IMAGE_IMPORT=NOT_RUN$/IMAGE_IMPORT=FAIL/' "$report"; exit 1; fi
+          if sudo env PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/manage.sh smoke "$EVIDENCE/smoke-state" "$POSTGRES_IMAGE" > "$EVIDENCE/smoke.log" 2>&1; then sed -i 's/^SMOKE_ACCEPTANCE=NOT_RUN$/SMOKE_ACCEPTANCE=PASS/' "$report"; else sed -i 's/^SMOKE_ACCEPTANCE=NOT_RUN$/SMOKE_ACCEPTANCE=FAIL/' "$report"; exit 1; fi
+          if sudo env RUNNER_TEMP="$RUNNER_TEMP" DEPLOY_R3_CREDENTIAL_TEST_IMAGE="suanjie-r3-credential-test:$CANDIDATE_SHA" DEPLOY_R3_FRONTEND_DIST_DIR="$GITHUB_WORKSPACE/web/dist" PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/persistence-acceptance.sh "$POSTGRES_IMAGE" "$RUNNER_TEMP/deploy-01c/lifecycle" > "$EVIDENCE/lifecycle.log" 2>&1; then
+            grep -Fqx 'PERSISTENCE_ACCEPTANCE=PASS' "$EVIDENCE/lifecycle.log"
+            grep -Fqx 'LIFECYCLE_RESOURCE_CLEANUP=PASS' "$EVIDENCE/lifecycle.log"
+            sed -i 's/^POSTGRES_LIFECYCLE=NOT_RUN$/POSTGRES_LIFECYCLE=PASS/; s/^KEYRING_BACKUP_RESTORE=NOT_RUN$/KEYRING_BACKUP_RESTORE=PASS/; s/^LEGACY_BACKUP_FORMAT_COMPAT=NOT_RUN$/LEGACY_BACKUP_FORMAT_COMPAT=PASS/' "$report"
+            : > "$EVIDENCE/lifecycle.pass"
+          else
+            sed -i 's/^POSTGRES_LIFECYCLE=NOT_RUN$/POSTGRES_LIFECYCLE=FAIL/; s/^KEYRING_BACKUP_RESTORE=NOT_RUN$/KEYRING_BACKUP_RESTORE=FAIL/; s/^LEGACY_BACKUP_FORMAT_COMPAT=NOT_RUN$/LEGACY_BACKUP_FORMAT_COMPAT=FAIL/' "$report"
+            exit 1
+          fi
+
+      - name: Verify temporary resource cleanup
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          set +e
+          cleanup_rc=0
+          containers=$(docker ps -a --format '{{.Names}}') || cleanup_rc=1
+          networks=$(docker network ls --format '{{.Name}}') || cleanup_rc=1
+          volumes=$(docker volume ls --format '{{.Name}}') || cleanup_rc=1
+          if printf '%s\n' "$containers" "$networks" "$volumes" | grep -Eq '^suanjie-(private|smoke)-[0-9a-f]{16}([_-]|$)'; then cleanup_rc=1; else grep_rc=$?; (( grep_rc == 1 )) || cleanup_rc=1; fi
+          registry_id=$(docker ps -aq --filter name='^/suanjie-r3-local-registry$') || cleanup_rc=1
+          if [[ -n "$registry_id" ]]; then docker rm -f "$registry_id" >/dev/null || cleanup_rc=1; fi
+          if [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            test_image=$(docker image ls -q "suanjie-r3-credential-test:$CANDIDATE_SHA") || cleanup_rc=1
+            source_tag=$(docker image ls -q "localhost:5000/suanjie-api:r3-$CANDIDATE_SHA") || cleanup_rc=1
+            source_digest=$(sed -n 's/^CANDIDATE_MANIFEST_DIGEST=//p' "$EVIDENCE/report.txt")
+            if [[ -n "$source_digest" ]]; then digest_ref="localhost:5000/suanjie-api@$source_digest"; else digest_ref=; fi
+            if [[ -n "$test_image" ]]; then docker image rm "$test_image" >/dev/null || cleanup_rc=1; fi
+            if [[ -n "$source_tag" ]]; then docker image rm "$source_tag" >/dev/null || cleanup_rc=1; fi
+            if [[ -n "$digest_ref" ]]; then docker image rm "$digest_ref" >/dev/null || cleanup_rc=1; fi
+          fi
+          registry_image=$(docker image ls -q registry:2) || cleanup_rc=1
+          if [[ -n "$registry_image" ]]; then docker image rm "$registry_image" >/dev/null || cleanup_rc=1; fi
+          sudo rm -f "$EVIDENCE/key-material/keyring-backup.key" || cleanup_rc=1
+          if [[ -d "$EVIDENCE/key-material" ]]; then sudo rmdir "$EVIDENCE/key-material" || cleanup_rc=1; fi
+          if [[ -d "$EVIDENCE/smoke-state" ]]; then sudo rmdir "$EVIDENCE/smoke-state" || cleanup_rc=1; fi
+          rm -f "$EVIDENCE/import.log" "$EVIDENCE/smoke.log" "$EVIDENCE/lifecycle.log" || cleanup_rc=1
+          [[ ! -e "$EVIDENCE/key-material/keyring-backup.key" && ! -e "$EVIDENCE/smoke-state" ]] || cleanup_rc=1
+          if (( cleanup_rc == 0 )); then sed -i 's/^RESOURCE_CLEANUP=NOT_RUN$/RESOURCE_CLEANUP=PASS/' "$EVIDENCE/report.txt"; : > "$EVIDENCE/cleanup.pass"; else sed -i 's/^RESOURCE_CLEANUP=NOT_RUN$/RESOURCE_CLEANUP=FAIL/' "$EVIDENCE/report.txt"; exit 1; fi
+
+      - name: Finalize report checksum
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -m 700 -p "$EVIDENCE"
+          [[ -f "$EVIDENCE/report.txt" ]] || printf '%s\n' "CANDIDATE_SOURCE_SHA=$CANDIDATE_SHA" 'IMAGE_IMPORT=NOT_RUN' 'SMOKE_ACCEPTANCE=NOT_RUN' 'POSTGRES_LIFECYCLE=NOT_RUN' 'KEYRING_BACKUP_RESTORE=NOT_RUN' 'LEGACY_BACKUP_FORMAT_COMPAT=NOT_RUN' 'RESOURCE_CLEANUP=NOT_RUN' 'HOST_INSTALLATION_ROLLBACK=NOT_RUN' > "$EVIDENCE/report.txt"
+          if [[ -f "$EVIDENCE/cleanup.pass" && -f "$EVIDENCE/lifecycle.pass" ]]; then printf '%s\n' 'ACCEPTANCE=PASS' >> "$EVIDENCE/report.txt"; else printf '%s\n' 'ACCEPTANCE=FAIL' >> "$EVIDENCE/report.txt"; fi
+          chmod 600 "$EVIDENCE/report.txt"
+          rm -f "$EVIDENCE/report.sha256"
+          sha256sum "$EVIDENCE/report.txt" > "$EVIDENCE/report.sha256"
+          chmod 600 "$EVIDENCE/report.sha256"
+          sha256sum --check "$EVIDENCE/report.sha256"
+
+      - name: Upload sanitized report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: deploy-06b-r3-${{github.event.pull_request.head.sha}}
+          path: |
+            ${{runner.temp}}/deploy-06b-r3/report.txt
+            ${{runner.temp}}/deploy-06b-r3/report.sha256
+          if-no-files-found: error
+          retention-days: 7
