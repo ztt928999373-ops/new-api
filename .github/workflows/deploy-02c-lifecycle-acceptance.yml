@@ -20,9 +20,9 @@ jobs:
     permissions:
       contents: read
     env:
-      EXPECTED_SOURCE_SHA: bc610398bc61fb5822399bd357ff8fb8488b9be6
-      EXPECTED_MANIFEST_DIGEST: sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c
-      EXPECTED_CONFIG_DIGEST: sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5
+      EXPECTED_SOURCE_SHA: 7153f13d25a9573e7c782c3646cac8f2b5c0e4f1
+      EXPECTED_MANIFEST_DIGEST: sha256:d84c16f373bf4c40473b2d86aeac11f3223cdf90d7814e114ae2116d8a7eabc0
+      EXPECTED_CONFIG_DIGEST: sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237
       POSTGRES_IMAGE: docker.io/library/postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
     steps:
       - name: Checkout exact reviewed mainline commit
@@ -47,7 +47,7 @@ jobs:
           [[ "$(gh api repos/ztt928999373-ops/new-api/git/ref/heads/product/v1 --jq '.object.sha')" == "$GITHUB_SHA" ]]
           grep -Fqx "    image: ghcr.io/ztt928999373-ops/suanjie-api@$EXPECTED_MANIFEST_DIGEST" deploy/private/compose.yml
           grep -Fqx "readonly expected_revision=$EXPECTED_SOURCE_SHA" deploy/private/persistence-acceptance.sh
-          [[ "$EXPECTED_CONFIG_DIGEST" == 'sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5' ]]
+          [[ "$EXPECTED_CONFIG_DIGEST" == 'sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237' ]]
 
       - name: Verify Docker and jq are available on hosted runner
         id: runner

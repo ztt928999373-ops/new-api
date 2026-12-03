@@ -7,10 +7,10 @@ repo=$(git -C "$here" rev-parse --show-toplevel)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
-readonly source_sha=bc610398bc61fb5822399bd357ff8fb8488b9be6
-readonly image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c'
-readonly manifest=sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c
-readonly config=sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5
+readonly source_sha=7153f13d25a9573e7c782c3646cac8f2b5c0e4f1
+readonly image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:d84c16f373bf4c40473b2d86aeac11f3223cdf90d7814e114ae2116d8a7eabc0'
+readonly manifest=sha256:d84c16f373bf4c40473b2d86aeac11f3223cdf90d7814e114ae2116d8a7eabc0
+readonly config=sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237
 readonly source='https://github.com/ztt928999373-ops/new-api'
 readonly mock="$tmp/docker"
 readonly log="$tmp/docker.log"
@@ -381,7 +381,7 @@ echo 'KEYRING_BIND_READONLY=PASS (private startup rejected a read-only keyring m
 rm -rf -- "$readonly_mount_state"
 
 grep -Fqx "    image: $image" "$here/compose.yml"
-grep -Fqx 'readonly expected_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6' "$here/persistence-acceptance.sh"
+grep -Fqx 'readonly expected_revision=7153f13d25a9573e7c782c3646cac8f2b5c0e4f1' "$here/persistence-acceptance.sh"
 grep -Fq 'verify_image "$image"' "$here/manage.sh"
 grep -Fq '== "$runtime_image_id"' "$here/manage.sh"
 grep -Fq 'approved_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}"' "$here/manage.sh"
