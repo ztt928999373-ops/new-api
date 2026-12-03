@@ -364,6 +364,12 @@ if [[ $action == smoke ]]; then
                 printf 'SMOKE_KEYRING_MOUNT_METADATA_BEGIN\n' >&2
                 docker_local inspect --format '{{json .Config.User}} {{json .Mounts}}' "$failed_app" | sed -E 's#("Source":")[^"]+#\1<path>#g' >&2 || cleanup_rc=1
                 stat -c 'keyring_directory mode=%a uid=%u gid=%g; file mode=%a uid=%u gid=%g size=%s' "$PRIVATE_KEYRING_DIR" "$PRIVATE_KEYRING_DIR/supplier.ring" >&2 || cleanup_rc=1
+                if docker_local run --rm --pull never --platform linux/amd64 --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+                    --mount "type=bind,src=$PRIVATE_KEYRING_DIR,dst=/keys" --entrypoint /new-api "$image" ops keyring-check --state /keys >/dev/null 2>&1; then
+                    echo 'SMOKE_KEYRING_CHECK=PASS' >&2
+                else
+                    echo 'SMOKE_KEYRING_CHECK=FAIL' >&2
+                fi
                 printf 'SMOKE_KEYRING_MOUNT_METADATA_END\n' >&2
             fi
         fi

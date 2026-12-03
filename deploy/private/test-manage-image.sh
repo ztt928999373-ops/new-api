@@ -115,6 +115,9 @@ case "$1 $2" in
       chmod 600 "$ring_dir/supplier.ring"
       exit 0
     fi
+    if [[ $args == *' ops keyring-check --state /keys '* ]]; then
+      exit 0
+    fi
     if [[ $args == *' ops keyring-restore '* ]]; then
       ring_dir=
       for arg in "$@"; do
