@@ -56,6 +56,7 @@ case "$1 $2" in
     case "$3" in
       '{{.Image}}') printf '%s\n' "${MOCK_CONTAINER_IMAGE:-${MOCK_RUNTIME_ID:-$MOCK_EXPECTED_CONFIG}}" ;;
       '{{.State.Health.Status}}') printf 'healthy\n' ;;
+      '{{json .Mounts}}') printf '[]\n' ;;
       *) exit 97 ;;
     esac
     ;;
