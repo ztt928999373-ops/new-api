@@ -125,6 +125,28 @@ func TestManagedRequestPollingCacheAndRevocation(t *testing.T) {
 	require.Error(t, err, "unsupported task entry never acquires a credential")
 }
 
+func TestInitSupplierCredentialStorageCreatesMetadataSchema(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "supplier-schema.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+
+	keyringDir := filepath.Join(t.TempDir(), "keyring")
+	require.NoError(t, credentialcrypto.InitializeLocalDirectory(keyringDir))
+	keyringPath := filepath.Join(keyringDir, "supplier.ring")
+	require.NoError(t, credentialcrypto.InitializeLocalFile(keyringPath))
+	t.Setenv("SUPPLIER_CREDENTIAL_KEYRING_PATH", keyringPath)
+	t.Setenv("SUPPLIER_CREDENTIAL_ENVIRONMENT", "test")
+	previous := SetChannelCredentialResolver(nil)
+	t.Cleanup(func() { SetChannelCredentialResolver(previous) })
+
+	require.NoError(t, InitSupplierCredentialStorage(db))
+	require.True(t, db.Migrator().HasTable(&credentials.Head{}))
+	require.True(t, db.Migrator().HasTable(&credentials.StoredVersion{}))
+	require.True(t, db.Migrator().HasTable(&credentials.AccessEvent{}))
+}
+
 func TestBailianManagedConfigurationAllowlist(t *testing.T) {
 	t.Setenv("BAILIAN_ALLOWED_MODELS", "")
 	for _, modelName := range []string{"qwen4-max", "qwen3.7-flash-2026-07-15"} {

@@ -69,7 +69,7 @@ func ConfiguredBailianBaseURL() string {
 	return baseURL
 }
 
-// Configuration is opt-in; this never creates KEKs or migrates legacy secrets.
+// Configuration is opt-in; schema setup never creates KEKs or migrates legacy secrets.
 func InitSupplierCredentialStorage(db *gorm.DB) error {
 	path := os.Getenv("SUPPLIER_CREDENTIAL_KEYRING_PATH")
 	if path == "" {
@@ -85,7 +85,7 @@ func InitSupplierCredentialStorage(db *gorm.DB) error {
 	}
 	id := "local-" + environment
 	s := &credentials.Store{DB: db, Environment: environment, ProviderID: id, Provider: p}
-	if !db.Migrator().HasTable(&credentials.Head{}) || !db.Migrator().HasTable(&credentials.StoredVersion{}) || !db.Migrator().HasTable(&credentials.AccessEvent{}) {
+	if err := s.MigrateSchema(); err != nil {
 		return credentialcrypto.ErrUnavailable
 	}
 	SetChannelCredentialResolver(&credentials.Resolver{Environment: environment, Repository: s, Providers: map[string]credentialcrypto.KeyProvider{id: p}, Audit: s})
