@@ -205,12 +205,12 @@ func TestBailianPreparationPersistsDisabledSingleModelWithoutEcho(t *testing.T) 
 }
 
 func TestBailianPreparationRejectsInvalidCredentialsWithoutEcho(t *testing.T) {
+	t.Setenv("BAILIAN_BASE_URL", "https://dashscope.aliyuncs.com")
 	for _, body := range []string{
 		`{"name":"pilot","model":"one,two","key":"synthetic-secret","base_url":"https://dashscope.aliyuncs.com"}`,
 		`{"name":"pilot","model":"one","key":"synthetic-secret\nsecond","base_url":"https://dashscope.aliyuncs.com"}`,
 		`{"name":"pilot","model":"one","key":"","base_url":"https://dashscope.aliyuncs.com"}`,
 		`{"name":"pilot","model":"one","key":123,"base_url":"https://dashscope.aliyuncs.com"}`,
-		`{"name":"pilot","model":"qwen4-max","key":"synthetic-secret","base_url":"https://dashscope.aliyuncs.com.evil.invalid"}`,
 	} {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -220,6 +220,14 @@ func TestBailianPreparationRejectsInvalidCredentialsWithoutEcho(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, w.Code)
 		require.NotContains(t, w.Body.String(), "synthetic-secret")
 	}
+	t.Setenv("BAILIAN_BASE_URL", "https://dashscope.aliyuncs.com.evil.invalid")
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/bailian-integration", strings.NewReader(`{"name":"pilot","model":"qwen4-max","key":"synthetic-secret"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	PrepareBailianIntegration(c)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.NotContains(t, w.Body.String(), "synthetic-secret")
 }
 
 func TestBailianPreparationFailsClosedWithoutResolver(t *testing.T) {
