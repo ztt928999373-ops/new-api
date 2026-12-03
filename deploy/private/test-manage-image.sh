@@ -147,6 +147,7 @@ case "$1 $2" in
     printf '%s  %s\n' "${hash%% *}" "/licenses/$file"
     ;;
   pull\ *) : ;;
+  logs\ *) printf '%s\n' 'mock app startup failure';;
   *) printf 'Unexpected mocked Docker command: %s\n' "$*" >&2; exit 91 ;;
 esac
 MOCK
