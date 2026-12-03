@@ -110,7 +110,7 @@ jobs:
             : > "$EVIDENCE/lifecycle.pass"
           else
             sed -i 's/^POSTGRES_LIFECYCLE=NOT_RUN$/POSTGRES_LIFECYCLE=FAIL/; s/^KEYRING_BACKUP_RESTORE=NOT_RUN$/KEYRING_BACKUP_RESTORE=FAIL/; s/^LEGACY_BACKUP_FORMAT_COMPAT=NOT_RUN$/LEGACY_BACKUP_FORMAT_COMPAT=FAIL/; s/^LEGACY_APP_UPGRADE=NOT_RUN$/LEGACY_APP_UPGRADE=FAIL/' "$report"
-            tail -n 30 "$EVIDENCE/lifecycle.log" | sed -E 's/(password|secret|token|key)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g; s/suanjie-private-[0-9a-f]{16}/suanjie-private-<id>/g'
+            tail -n 100 "$EVIDENCE/lifecycle.log" | sed -E 's/(password|secret|token|key)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g; s/suanjie-private-[0-9a-f]{16}/suanjie-private-<id>/g'
             exit 1
           fi
 
@@ -170,6 +170,12 @@ jobs:
           sudo rm -f "$EVIDENCE/key-material/keyring-backup.key" || cleanup_rc=1
           if [[ -d "$EVIDENCE/key-material" ]]; then sudo rmdir "$EVIDENCE/key-material" || cleanup_rc=1; fi
           if [[ -d "$EVIDENCE/smoke-state" ]]; then sudo rmdir "$EVIDENCE/smoke-state" || cleanup_rc=1; fi
+          for log in import.log smoke.log lifecycle.log; do
+            if [[ -f "$EVIDENCE/$log" ]]; then
+              sed -E 's/(password|secret|token|key)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g; s/suanjie-private-[0-9a-f]{16}/suanjie-private-<id>/g' "$EVIDENCE/$log" > "$EVIDENCE/$log.redacted" || cleanup_rc=1
+              chmod 600 "$EVIDENCE/$log.redacted" || cleanup_rc=1
+            fi
+          done
           rm -f "$EVIDENCE/import.log" "$EVIDENCE/smoke.log" "$EVIDENCE/lifecycle.log" || cleanup_rc=1
           [[ ! -e "$EVIDENCE/key-material/keyring-backup.key" && ! -e "$EVIDENCE/smoke-state" ]] || cleanup_rc=1
           if (( cleanup_rc == 0 )); then sed -i 's/^RESOURCE_CLEANUP=NOT_RUN$/RESOURCE_CLEANUP=PASS/' "$EVIDENCE/report.txt"; : > "$EVIDENCE/cleanup.pass"; else sed -i 's/^RESOURCE_CLEANUP=NOT_RUN$/RESOURCE_CLEANUP=FAIL/' "$EVIDENCE/report.txt"; exit 1; fi
@@ -198,5 +204,6 @@ jobs:
           path: |
             ${{runner.temp}}/deploy-06b-r3/report.txt
             ${{runner.temp}}/deploy-06b-r3/report.sha256
+            ${{runner.temp}}/deploy-06b-r3/*.log.redacted
           if-no-files-found: error
           retention-days: 7
