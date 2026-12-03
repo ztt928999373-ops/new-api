@@ -16,6 +16,7 @@ readonly legacy="$root/legacy"
 readonly legacy_restored="$root/legacy-restored"
 readonly legacy_worktree="$root/legacy-worktree"
 readonly legacy_tool_revision=853ce7c757ca8c8b25445db2dbd49b797be46db5
+readonly legacy_source_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
 readonly app_port=39129
 readonly restore_port=39130
 readonly expected_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
@@ -340,7 +341,7 @@ bash "$legacy_manager" stop-app "$legacy"
 legacy_backup_output=$(bash "$legacy_manager" backup "$legacy")
 legacy_backup=$(sed -n 's/^Backup complete: \(.*\) (contains secrets; encrypt before transfer)$/\1/p' <<< "$legacy_backup_output")
 [[ -n $legacy_backup && $(wc -l < "$legacy_backup/versions.txt") == 5 && ! -e $legacy_backup/supplier.ring.enc ]] || fail 'LEGACY_BACKUP_FORMAT=FAIL.'
-grep -Fqx "SOURCE_REVISION=$expected_revision" "$legacy_backup/versions.txt" || fail 'LEGACY_BACKUP_SOURCE_IDENTITY=FAIL.'
+grep -Fqx "SOURCE_REVISION=$legacy_source_revision" "$legacy_backup/versions.txt" || fail 'LEGACY_BACKUP_SOURCE_IDENTITY=FAIL.'
 grep -Fqx "DEPLOY_TOOL_REVISION=$legacy_tool_revision" "$legacy_backup/versions.txt" || fail 'LEGACY_BACKUP_TOOL_IDENTITY=FAIL.'
 bash "$manager" restore "$legacy_restored" "$legacy_backup" 39132
 bash "$manager" start "$legacy_restored"
