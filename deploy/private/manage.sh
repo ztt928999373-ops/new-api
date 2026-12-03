@@ -6,9 +6,9 @@ export LC_ALL=C
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(git -C "$here" rev-parse --show-toplevel)
-revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
-image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c'
-config_digest='sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5'
+revision=7153f13d25a9573e7c782c3646cac8f2b5c0e4f1
+image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:d84c16f373bf4c40473b2d86aeac11f3223cdf90d7814e114ae2116d8a7eabc0'
+config_digest='sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237'
 legacy_source_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
 legacy_tool_revision=853ce7c757ca8c8b25445db2dbd49b797be46db5
 legacy_image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c'

@@ -59,3 +59,33 @@ jobs:
       - name: Verify fixed deployment image and reject cold builds
         shell: bash
         run: bash deploy/private/test-manage-image.sh
+
+      - name: Verify published image runtime identity
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:d84c16f373bf4c40473b2d86aeac11f3223cdf90d7814e114ae2116d8a7eabc0'
+          revision='7153f13d25a9573e7c782c3646cac8f2b5c0e4f1'
+          name="suanjie-runtime-identity-${GITHUB_RUN_ID}"
+          state=$(mktemp -d)
+          cleanup() {
+            docker rm -f "$name" >/dev/null 2>&1 || true
+            sudo rm -rf -- "$state"
+          }
+          trap cleanup EXIT
+          docker pull --platform linux/amd64 "$image"
+          docker run -d --name "$name" --network none --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m \
+            --mount "type=bind,src=$state,dst=/data" \
+            -e BATCH_UPDATE_ENABLED=false -e MEMORY_CACHE_ENABLED=false \
+            -e DEBUG=false -e ENABLE_PPROF=false \
+            "$image" --log-dir /data/logs >/dev/null
+          for attempt in {1..60}; do
+            if docker exec "$name" wget -q -T 2 -O - http://127.0.0.1:3000/api/status > "$RUNNER_TEMP/status.json"; then break; fi
+            (( attempt < 60 )) || { docker logs "$name"; exit 1; }
+            sleep 2
+          done
+          jq -e --arg version "commit-$revision" --arg revision "$revision" \
+            '.success == true and .data.version == $version and .data.source_revision == $revision' \
+            "$RUNNER_TEMP/status.json"
+          printf 'Published image /api/status version and source_revision match %s\n' "$revision"

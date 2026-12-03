@@ -1,6 +1,6 @@
 # 算介 API：Ubuntu 24.04 单节点私有部署（DEPLOY-02）
 
-**固定镜像部署准备（DEPLOY-02C）。** R10 历史宿主网络验收基线为源码 SHA `6132c5d8cb5d95e28a6444af4def7da780c2776f`；它不是当前部署镜像。当前部署镜像源码 SHA 为 `bc610398bc61fb5822399bd357ff8fb8488b9be6`，固定 Manifest Digest 为 `sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c`，Config Digest 为 `sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5`。`manage.sh` 当前工具 SHA 是实际部署资产 Git 提交 SHA，与镜像源码 SHA 分开记录。正式服务器路径只允许导入并校验固定 GHCR Digest，`manage.sh build` 明确拒绝冷构建；镜像发布与动态生命周期验收仍需各自审批。本 PR 的普通 CI 不触发 Docker 生命周期 Workflow。
+**固定镜像部署准备（DEPLOY-06C）。** R10 历史宿主网络验收基线为源码 SHA `6132c5d8cb5d95e28a6444af4def7da780c2776f`；它不是当前部署镜像。当前部署镜像源码 SHA 为 `7153f13d25a9573e7c782c3646cac8f2b5c0e4f1`，固定 Manifest Digest 为 `sha256:d84c16f373bf4c40473b2d86aeac11f3223cdf90d7814e114ae2116d8a7eabc0`，Config Digest 为 `sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237`。源码的 `VERSION` 为空，因此该发布构建的运行时版本由 Dockerfile 回退为 `commit-7153f13d25a9573e7c782c3646cac8f2b5c0e4f1`；OCI `org.opencontainers.image.version` 标签值为 `sha-7153f13d25a9573e7c782c3646cac8f2b5c0e4f1`，与运行时版本字符串不同，但两者均标识相同源码 SHA。`manage.sh` 当前工具 SHA 是实际部署资产 Git 提交 SHA，与镜像源码 SHA 分开记录。正式服务器路径只允许导入并校验固定 GHCR Digest，`manage.sh build` 明确拒绝冷构建；镜像发布与动态生命周期验收仍需各自审批。本 PR 的普通 CI 不触发 Docker 生命周期 Workflow。
 
 当前固定镜像动态入口仅为 `.github/workflows/deploy-02c-lifecycle-acceptance.yml`。在所有者对合并后的精确 `product/v1` SHA 单次授权后，按顺序导入并核验固定镜像、运行 `manage.sh smoke`（复用 `smoke.mjs` 覆盖 Root 登录、注册/充值关闭、API Key、Mock 渠道及文本模型调用），再运行 PostgreSQL 持久化/备份/恢复/日志生命周期验收，最后检查临时状态目录及测试容器、网络、卷残留。运行时检查实际 Smoke 容器无宿主端口且只加入内部隔离网络、私有实例 app 仅发布至 `127.0.0.1`、PostgreSQL 无宿主端口且仅位于实际内部数据库网络。报告仅上传脱敏阶段状态和摘要，不上传凭据、`.env`、备份或完整私有状态；报告/校验和/Artifact 任一失败均不得视为验收成功。R10 及旧 `runner-acceptance.sh` 是历史宿主网络证据，不是当前入口；`HOST_INSTALLATION_ROLLBACK=NOT_RUN`，Runner 生命周期检查也不等于服务器软件包回滚。
 
@@ -161,6 +161,8 @@ bash deploy/private/manage.sh restore "$new_state" "$TRUSTED_BACKUP" 3001
 # restore 只载入到新卷，不启动 app。校验成功后才启动并执行私有验收。
 bash deploy/private/manage.sh start "$new_state"
 ```
+
+DEPLOY-06C 从原私有实例升级时，先固定使用旧版部署工具 `853ce7c757ca8c8b25445db2dbd49b797be46db5` 对原 state 执行 `stop-app` 和 `backup`，不要先用新版工具切换或改写原 state。此旧版实例没有 supplier keyring；旧镜像无需、也不得被要求运行新版 `keyring-*` 命令。保存旧 state、卷及旧工具检出不动，并按前述步骤对旧工具生成的完整备份进行 age 外层加密与校验。待新版部署工具进入获批主线后，使用新版工具将该旧格式备份 `restore` 到新的 state 路径和独立 Docker 项目/卷，再启动并验收。新版工具按旧版源码、镜像和工具 SHA 识别该备份，并为没有 keyring 的旧备份初始化新的空 keyring；旧实例不被覆盖。切换前保留旧 state 和旧卷作为回退点；新实例开始写入后，回切旧实例前必须先停写并处理两边数据差异，不能直接丢弃新写入。
 
 标准跨服务器迁移顺序：
 
