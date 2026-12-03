@@ -353,8 +353,16 @@ if [[ $action == smoke ]]; then
     require_fresh_project
     compose pull db mock
     cleanup_smoke() {
-        local rc=$? cleanup_rc=0 containers volumes networks
+        local rc=$? cleanup_rc=0 containers volumes networks failed_app
         trap - EXIT
+        if (( rc != 0 )); then
+            failed_app=$(compose ps --all -q app) || cleanup_rc=1
+            if [[ -n $failed_app ]]; then
+                printf 'SMOKE_APP_LOG_REDACTED_BEGIN\n' >&2
+                docker_local logs --tail 30 "$failed_app" 2>&1 | sed -E 's/(password|secret|token|api[_-]?key|authorization|credential)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/Bearer[[:space:]]+[^[:space:]]+/Bearer <redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g'
+                printf 'SMOKE_APP_LOG_REDACTED_END\n' >&2
+            fi
+        fi
         if ! compose down --volumes; then
             echo "Smoke cleanup failed for $project; inspect only this synthetic project." >&2
             cleanup_rc=1
