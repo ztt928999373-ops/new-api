@@ -11,6 +11,9 @@ image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb2169668
 config_digest='sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5'
 legacy_source_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
 legacy_tool_revision=853ce7c757ca8c8b25445db2dbd49b797be46db5
+legacy_image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c'
+legacy_manifest_digest=sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c
+legacy_config_digest=sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5
 manifest_digest=${image##*@}
 tool_revision=$(git -C "$repo" rev-parse HEAD)
 source_url=https://github.com/ztt928999373-ops/new-api
@@ -105,6 +108,10 @@ verify_image() {
 
 approved_runtime_image_id() {
     [[ $1 == "$config_digest" || $1 == "$manifest_digest" ]]
+}
+
+approved_legacy_runtime_image_id() {
+    [[ $1 == "$legacy_config_digest" || $1 == "$legacy_manifest_digest" ]]
 }
 
 validate_pg() {
@@ -294,7 +301,7 @@ case $action in
         legacy_backup=false
         if [[ $version_count == 5 &&
               ${backup_version_lines[0]} == "SOURCE_REVISION=$legacy_source_revision" &&
-              ${backup_version_lines[1]} == "APP_IMAGE_REF=$image" &&
+              ${backup_version_lines[1]} == "APP_IMAGE_REF=$legacy_image" &&
               ${backup_version_lines[2]} == "DEPLOY_TOOL_REVISION=$legacy_tool_revision" &&
               ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
               ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]]; then
@@ -314,7 +321,11 @@ case $action in
             [[ -f $backup/supplier.ring.enc && ! -L $backup/supplier.ring.enc && -O $backup/supplier.ring.enc && $(stat -c %a "$backup/supplier.ring.enc") == 600 ]] || die 'Encrypted keyring backup is missing or not owner-only.'
             check_keyring_backup_key
         fi
-        approved_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}" || die 'Backup image ID is not an approved runtime identity for the pinned manifest.'
+        if [[ $legacy_backup == true ]]; then
+            approved_legacy_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}" || die 'Backup image ID is not an approved legacy runtime identity.'
+        else
+            approved_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}" || die 'Backup image ID is not an approved runtime identity for the pinned manifest.'
+        fi
         # Recompute only the fixed files, rather than opening arbitrary paths from a manifest.
         backup_files=(database.dump app-data.tar secrets.env versions.txt)
         [[ $version_count != 7 ]] || backup_files+=(supplier.ring.enc)

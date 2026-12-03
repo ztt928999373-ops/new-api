@@ -385,5 +385,7 @@ grep -Fqx 'readonly expected_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6' 
 grep -Fq 'verify_image "$image"' "$here/manage.sh"
 grep -Fq '== "$runtime_image_id"' "$here/manage.sh"
 grep -Fq 'approved_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}"' "$here/manage.sh"
+grep -Fq 'APP_IMAGE_REF=$legacy_image' "$here/manage.sh"
+grep -Fq 'approved_legacy_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}"' "$here/manage.sh"
 grep -Fq 'SMOKE_RESOURCE_CLEANUP' "$here/manage.sh"
 echo 'COMPOSE_AND_LIFECYCLE_TARGETS=PASS'
