@@ -17,8 +17,6 @@ jobs:
     env:
       POSTGRES_IMAGE: docker.io/library/postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
       CANDIDATE_SHA: unknown
-      CANDIDATE_SHA: unknown
-      EVIDENCE: ${{runner.temp}}/deploy-06b-r3
     steps:
       - name: Checkout candidate source
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -34,6 +32,7 @@ jobs:
           CANDIDATE_SHA=$(git rev-parse HEAD)
           [[ "$CANDIDATE_SHA" == "${{github.event.pull_request.head.sha}}" ]]
           echo "CANDIDATE_SHA=$CANDIDATE_SHA" >> "$GITHUB_ENV"
+          echo "EVIDENCE=$RUNNER_TEMP/deploy-06b-r3" >> "$GITHUB_ENV"
 
 
       - name: Set up Bun

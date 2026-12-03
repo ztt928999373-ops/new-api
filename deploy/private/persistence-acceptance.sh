@@ -203,7 +203,7 @@ done
 counter_after_restart=$(jq '[.keys[].Counter] | add' "$original/keyring/supplier.ring")
 [[ $counter_after_restart == "$counter_before_restart" ]] || fail 'NONCE_COUNTER_RESTART_PERSISTENCE=FAIL.'
 record 'KEYRING_WRITABLE_MOUNT_NONCE_PERSISTENCE_AFTER_RESTART=PASS'
-docker_local run --rm --network "\${original_project}_database" --read-only --cap-drop ALL --security-opt no-new-privileges \
+docker_local run --rm --network "${original_project}_database" --read-only --cap-drop ALL --security-opt no-new-privileges \
   --mount "type=bind,src=$original/keyring,dst=/keys" \
   -e "DEPLOY_R3_DATABASE_URL=postgresql://suanjie:$db_password@db:5432/suanjie?sslmode=disable" \
   -e DEPLOY_R3_KEYRING_DIR=/keys "$credential_test_image" -test.run '^TestR3PostgresContainerManagedCredentialDecryptAndRotate$' -test.v || fail 'POSTGRES_CREDENTIAL_DECRYPT_AFTER_RESTART=FAIL.'

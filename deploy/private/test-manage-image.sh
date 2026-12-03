@@ -337,7 +337,6 @@ expect_import_rejected() {
   printf '%s=PASS (rejected)\n' "$name"
 }
 expect_import_rejected WRONG_RUNTIME_ID MOCK_RUNTIME_ID=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-expect_import_rejected KEYRING_BIND_READONLY MOCK_KEYRING_READONLY=true
 expect_import_rejected WRONG_DESCRIPTOR MOCK_RUNTIME_ID="$manifest" MOCK_DESCRIPTOR_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 expect_import_rejected WRONG_DESCRIPTOR_MEDIA_TYPE MOCK_RUNTIME_ID="$manifest" MOCK_DESCRIPTOR_DIGEST="$manifest" MOCK_DESCRIPTOR_MEDIA=application/vnd.oci.image.index.v1+json
 expect_import_rejected WRONG_REPO_DIGEST MOCK_REPO_DIGEST=ghcr.io/ztt928999373-ops/suanjie-api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -349,6 +348,17 @@ expect_import_rejected MANIFEST_LOOKUP_FAILURE MOCK_MANIFEST_FAIL=1
 expect_import_rejected IMAGE_INSPECT_FAILURE MOCK_INSPECT_FAIL=1
 expect_import_rejected MANIFEST_CONFIG_REPLACED MOCK_MANIFEST_MODE=tampered MOCK_MANIFEST_CONFIG=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 expect_import_rejected LICENSE_HASH_MISMATCH MOCK_BAD_LICENSE=NOTICE
+
+readonly readonly_mount_state="$tmp/readonly-mount-state"
+write_state "$readonly_mount_state" suanjie-private-5555555555555555
+if env MOCK_RUNTIME_ID="$config" MOCK_DESCRIPTOR_DIGEST=none MOCK_KEYRING_READONLY=true \
+  bash "$here/manage.sh" start "$readonly_mount_state" >"$tmp/readonly-mount.out" 2>&1; then
+  echo 'KEYRING_BIND_READONLY=FAIL (private startup accepted a read-only keyring mount)' >&2
+  exit 1
+fi
+grep -Fq 'Rendered Compose plan violates the private network or configuration contract.' "$tmp/readonly-mount.out"
+echo 'KEYRING_BIND_READONLY=PASS (private startup rejected a read-only keyring mount)'
+rm -rf -- "$readonly_mount_state"
 
 grep -Fqx "    image: $image" "$here/compose.yml"
 grep -Fqx 'readonly expected_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6' "$here/persistence-acceptance.sh"
