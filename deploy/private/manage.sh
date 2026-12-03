@@ -178,7 +178,7 @@ check_app_image() {
 }
 
 validate_plan() {
-    local mode=$1 path permissions
+    local mode=$1 path permissions rendered violations
     local -a assets=(init-db.sql)
     if [[ $mode == smoke ]]; then assets+=(smoke.mjs); fi
     for path in "${assets[@]}"; do
@@ -188,34 +188,34 @@ validate_plan() {
     done
     [[ -d $PRIVATE_KEYRING_DIR && ! -L $PRIVATE_KEYRING_DIR && -O $PRIVATE_KEYRING_DIR && $(stat -c %a "$PRIVATE_KEYRING_DIR") == 700 &&
        -f $PRIVATE_KEYRING_DIR/supplier.ring && ! -L $PRIVATE_KEYRING_DIR/supplier.ring && -O $PRIVATE_KEYRING_DIR/supplier.ring && $(stat -c %a "$PRIVATE_KEYRING_DIR/supplier.ring") == 600 ]] || die 'Supplier keyring directory/file permissions must be 0700/0600.'
-    # Render only into the local verifier; never print the interpolated plan.
-    compose config --format json | jq -e --arg mode "$mode" --arg keyring "$PRIVATE_KEYRING_DIR" --arg bailian "$bailian_base_url" '
-        .networks.database.internal == true and
-        .networks.database.driver_opts["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated" and
-        (.services.db.networks | keys) == ["database"] and
-        (.services.db.ports // []) == [] and
-        .services.app.environment.SUPPLIER_CREDENTIAL_KEYRING_PATH == "/run/credentials/supplier.ring" and
-        .services.app.environment.SUPPLIER_CREDENTIAL_ENVIRONMENT == "production" and
-        .services.app.environment.BAILIAN_BASE_URL == $bailian and
-        .services.app.read_only == true and
-        .services.app.cap_drop == ["ALL"] and
-        (.services.app.security_opt | any(. == "no-new-privileges:true")) and
-        (.services.app.volumes | any(.type == "bind" and .source == $keyring and .target == "/run/credentials" and .read_only == false)) and
-        .services.app.environment.REDIS_CONN_STRING == "" and
-        .services.app.environment.BATCH_UPDATE_ENABLED == "false" and
-        .services.app.environment.SESSION_COOKIE_SECURE == "false" and
-        (if $mode == "smoke" then
-            (.services | keys) == ["app", "db", "mock"] and
-            (.services.app.networks | keys) == ["database"] and
-            (.services.mock.networks | keys) == ["database"] and
-            (.services.app.ports // []) == [] and (.services.mock.ports // []) == []
-        else
-            (.services | keys) == ["app", "db"] and
-            (.services.app.networks | keys) == ["database", "edge"] and
-            (.services.app.ports | length) == 1 and
-            .services.app.ports[0].host_ip == "127.0.0.1" and .services.app.ports[0].target == 3000
-        end)
-    ' >/dev/null || die 'Rendered Compose plan violates the private network or configuration contract.'
+    # Never print rendered Compose JSON because it contains interpolated secrets.
+    rendered=$(compose config --format json) || die 'Could not render the private Compose plan.'
+    violations=$(jq -r --arg mode "$mode" --arg keyring "$PRIVATE_KEYRING_DIR" --arg bailian "$bailian_base_url" '
+        [
+            {name:"database_internal", ok:(.networks.database.internal == true)},
+            {name:"database_isolated_gateway", ok:(.networks.database.driver_opts["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated")},
+            {name:"database_network_membership", ok:((.services.db.networks | keys) == ["database"])},
+            {name:"database_host_ports_absent", ok:((.services.db.ports // []) == [])},
+            {name:"keyring_path", ok:(.services.app.environment.SUPPLIER_CREDENTIAL_KEYRING_PATH == "/run/credentials/supplier.ring")},
+            {name:"keyring_environment", ok:(.services.app.environment.SUPPLIER_CREDENTIAL_ENVIRONMENT == "production")},
+            {name:"bailian_endpoint", ok:(.services.app.environment.BAILIAN_BASE_URL == $bailian)},
+            {name:"app_read_only", ok:(.services.app.read_only == true)},
+            {name:"app_capabilities_dropped", ok:(.services.app.cap_drop == ["ALL"])},
+            {name:"no_new_privileges", ok:(.services.app.security_opt | any(. == "no-new-privileges:true"))},
+            {name:"writable_private_keyring_mount", ok:(.services.app.volumes | any(.type == "bind" and .source == $keyring and .target == "/run/credentials" and .read_only == false))},
+            {name:"redis_disabled", ok:(.services.app.environment.REDIS_CONN_STRING == "")},
+            {name:"batch_updates_disabled", ok:(.services.app.environment.BATCH_UPDATE_ENABLED == "false")},
+            {name:"secure_cookie_disabled_for_ssh_tunnel", ok:(.services.app.environment.SESSION_COOKIE_SECURE == "false")},
+            (if $mode == "smoke" then {name:"smoke_services", ok:((.services | keys) == ["app", "db", "mock"])} else {name:"private_services", ok:((.services | keys) == ["app", "db"])} end),
+            (if $mode == "smoke" then {name:"smoke_app_network", ok:((.services.app.networks | keys) == ["database"])} else {name:"private_app_networks", ok:((.services.app.networks | keys) == ["database", "edge"])} end),
+            (if $mode == "smoke" then {name:"smoke_mock_network", ok:((.services.mock.networks | keys) == ["database"])} else {name:"private_loopback_port", ok:((.services.app.ports | length) == 1 and .services.app.ports[0].host_ip == "127.0.0.1" and .services.app.ports[0].target == 3000)} end),
+            (if $mode == "smoke" then {name:"smoke_ports_absent", ok:((.services.app.ports // []) == [] and (.services.mock.ports // []) == [])} else {name:"private_app_port_present", ok:((.services.app.ports | length) == 1)} end)
+        ] | map(select(.ok != true) | .name) | .[]
+    ' <<<"$rendered") || die 'Could not inspect the private Compose plan.'
+    if [[ -n $violations ]]; then
+        printf 'Compose contract mismatch: %s\n' "$violations" >&2
+        die 'Rendered Compose plan violates the private network or configuration contract.'
+    fi
 }
 
 check_pg17() {
