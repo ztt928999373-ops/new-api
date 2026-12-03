@@ -125,6 +125,52 @@ func TestManagedRequestPollingCacheAndRevocation(t *testing.T) {
 	require.Error(t, err, "unsupported task entry never acquires a credential")
 }
 
+func TestBailianManagedConfigurationAllowlist(t *testing.T) {
+	t.Setenv("BAILIAN_ALLOWED_MODELS", "")
+	for _, modelName := range []string{"qwen4-max", "qwen3.7-flash-2026-07-15"} {
+		require.True(t, BailianModelAllowed(modelName), modelName)
+	}
+	for _, modelName := range []string{"unknown-model", "qwen4-max,other", "qwen4-max "} {
+		require.False(t, BailianModelAllowed(modelName), modelName)
+	}
+
+	t.Setenv("BAILIAN_ALLOWED_MODELS", "qwen4-max,approved-future-model")
+	require.True(t, BailianModelAllowed("approved-future-model"))
+	require.False(t, BailianModelAllowed("qwen3.7-flash-2026-07-15"))
+}
+
+func TestBailianBaseURLAllowsOnlyBeijingEndpoints(t *testing.T) {
+	for _, raw := range []string{
+		"https://dashscope.aliyuncs.com",
+		"https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+	} {
+		require.True(t, ValidateBailianBaseURL(raw), raw)
+	}
+	for _, raw := range []string{
+		"http://dashscope.aliyuncs.com",
+		"https://dashscope.aliyuncs.com:443",
+		"https://dashscope.aliyuncs.com/compatible-mode/v1",
+		"https://dashscope.aliyuncs.com.evil.invalid",
+		"https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com:443/compatible-mode/v1",
+		"https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com.evil.invalid/compatible-mode/v1",
+		"https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v2",
+		"https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/",
+		"https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1?redirect=https://evil.invalid",
+		"https://user@ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+	} {
+		require.False(t, ValidateBailianBaseURL(raw), raw)
+	}
+}
+
+func TestConfiguredBailianBaseURLUsesValidatedInstanceSetting(t *testing.T) {
+	t.Setenv("BAILIAN_BASE_URL", "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+	require.Equal(t, "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", ConfiguredBailianBaseURL())
+	t.Setenv("BAILIAN_BASE_URL", "https://attacker.invalid/v1")
+	require.Empty(t, ConfiguredBailianBaseURL())
+	t.Setenv("BAILIAN_BASE_URL", "")
+	require.Equal(t, "https://dashscope.aliyuncs.com", ConfiguredBailianBaseURL())
+}
+
 func TestEncryptedChannelMigrationBackupMultiKeyAndRevocation(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

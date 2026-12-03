@@ -21,7 +21,10 @@ services:
       SESSION_COOKIE_SECURE: 'false' # HTTP only inside SSH; do not expose via a proxy.
       SESSION_COOKIE_TRUSTED_URL: ''
       PASSWORD_LOGIN_ENCRYPTION_ENABLED: 'true'
-      SUPPLIER_CREDENTIAL_KEYRING_PATH: ''
+      SUPPLIER_CREDENTIAL_KEYRING_PATH: /run/credentials/supplier.ring
+      SUPPLIER_CREDENTIAL_ENVIRONMENT: production
+      BAILIAN_ALLOWED_MODELS: ${PRIVATE_BAILIAN_ALLOWED_MODELS:-qwen3.7-flash-2026-07-15,qwen4-max}
+      BAILIAN_BASE_URL: ${PRIVATE_BAILIAN_BASE_URL:-https://dashscope.aliyuncs.com}
       TOTP_KEY_DIRECTORY: ''
       DEBUG: 'false'
       ENABLE_PPROF: 'false'
@@ -31,7 +34,14 @@ services:
     cap_drop: [ALL]
     security_opt: ['no-new-privileges:true']
     tmpfs: ['/tmp:rw,noexec,nosuid,nodev,mode=1777,size=128m']
-    volumes: [app-data:/data]
+    volumes:
+      - app-data:/data
+      - type: bind
+        source: ${PRIVATE_KEYRING_FILE:?Missing private supplier keyring}
+        target: /run/credentials/supplier.ring
+        read_only: true
+        bind:
+          create_host_path: false
     networks: [database, edge]
     depends_on:
       db:

@@ -1,6 +1,7 @@
 package ali
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,12 @@ func aliAnthropicMessagesModelPatterns() []string {
 		pattern := strings.ToLower(strings.TrimSpace(item))
 		return pattern, pattern != ""
 	})
+}
+
+func aliRequestURL(baseURL, path string) string {
+	baseURL = strings.TrimSuffix(baseURL, "/compatible-mode/v1")
+	baseURL = strings.TrimSuffix(baseURL, "/")
+	return baseURL + path
 }
 
 func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dto.GeminiChatRequest) (any, error) {
@@ -91,26 +98,26 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	switch info.RelayFormat {
 	case types.RelayFormatClaude:
 		if supportsAliAnthropicMessages(info.UpstreamModelName) {
-			fullRequestURL = fmt.Sprintf("%s/apps/anthropic/v1/messages", info.ChannelBaseUrl)
+			fullRequestURL = aliRequestURL(info.ChannelBaseUrl, "/apps/anthropic/v1/messages")
 		} else {
-			fullRequestURL = fmt.Sprintf("%s/compatible-mode/v1/chat/completions", info.ChannelBaseUrl)
+			fullRequestURL = aliRequestURL(info.ChannelBaseUrl, "/compatible-mode/v1/chat/completions")
 		}
 	default:
 		switch info.RelayMode {
 		case constant.RelayModeEmbeddings:
 			if isMultimodalEmbeddingModel(info.UpstreamModelName) {
-				fullRequestURL = fmt.Sprintf("%s/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding", info.ChannelBaseUrl)
+				fullRequestURL = aliRequestURL(info.ChannelBaseUrl, "/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding")
 			} else {
-				fullRequestURL = fmt.Sprintf("%s/compatible-mode/v1/embeddings", info.ChannelBaseUrl)
+				fullRequestURL = aliRequestURL(info.ChannelBaseUrl, "/compatible-mode/v1/embeddings")
 			}
 		case constant.RelayModeRerank:
-			fullRequestURL = fmt.Sprintf("%s/api/v1/services/rerank/text-rerank/text-rerank", info.ChannelBaseUrl)
+			fullRequestURL = aliRequestURL(info.ChannelBaseUrl, "/api/v1/services/rerank/text-rerank/text-rerank")
 		case constant.RelayModeResponses:
-			fullRequestURL = fmt.Sprintf("%s/compatible-mode/v1/responses", info.ChannelBaseUrl)
+			fullRequestURL = aliRequestURL(info.ChannelBaseUrl, "/compatible-mode/v1/responses")
 		case constant.RelayModeCompletions:
-			fullRequestURL = fmt.Sprintf("%s/compatible-mode/v1/completions", info.ChannelBaseUrl)
+			fullRequestURL = aliRequestURL(info.ChannelBaseUrl, "/compatible-mode/v1/completions")
 		default:
-			fullRequestURL = fmt.Sprintf("%s/compatible-mode/v1/chat/completions", info.ChannelBaseUrl)
+			fullRequestURL = aliRequestURL(info.ChannelBaseUrl, "/compatible-mode/v1/chat/completions")
 		}
 	}
 
@@ -132,6 +139,9 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) (any, error) {
 	if request == nil {
 		return nil, errors.New("request is nil")
+	}
+	if c != nil && c.GetBool("bailian_managed_channel") && info.UpstreamModelName == "qwen4-max" {
+		request.EnableThinking = json.RawMessage(`false`)
 	}
 	// docs: https://bailian.console.aliyun.com/?tab=api#/api/?type=model&url=2712216
 	// fix: InternalError.Algo.InvalidParameter: The value of the enable_thinking parameter is restricted to True.
@@ -198,11 +208,13 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	case types.RelayFormatClaude:
 		if supportsAliAnthropicMessages(info.UpstreamModelName) {
 			adaptor := claude.Adaptor{}
-			return adaptor.DoResponse(c, resp, info)
+			usage, err = adaptor.DoResponse(c, resp, info)
+			return managedQwen4Usage(c, info, usage), err
 		}
 
 		adaptor := openai.Adaptor{}
-		return adaptor.DoResponse(c, resp, info)
+		usage, err = adaptor.DoResponse(c, resp, info)
+		return managedQwen4Usage(c, info, usage), err
 	default:
 		switch info.RelayMode {
 		case constant.RelayModeRerank:
@@ -218,8 +230,24 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 			adaptor := openai.Adaptor{}
 			usage, err = adaptor.DoResponse(c, resp, info)
 		}
-		return usage, err
+		return managedQwen4Usage(c, info, usage), err
 	}
+}
+
+func managedQwen4Usage(c *gin.Context, info *relaycommon.RelayInfo, usage any) any {
+	if c == nil || !c.GetBool("bailian_managed_channel") || info == nil || info.UpstreamModelName != "qwen4-max" {
+		return usage
+	}
+	switch value := usage.(type) {
+	case *dto.Usage:
+		if value != nil {
+			value.UsageSemantic = dto.BillingUsageSemanticBailianQwen4Max
+		}
+	case dto.Usage:
+		value.UsageSemantic = dto.BillingUsageSemanticBailianQwen4Max
+		return value
+	}
+	return usage
 }
 
 func (a *Adaptor) GetModelList() []string {

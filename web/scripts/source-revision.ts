@@ -29,6 +29,7 @@ export function readSourceRevision(root: string): string {
     const revision = git('rev-parse', '--verify', 'HEAD')
     return /^[0-9a-f]{40}$/.test(revision) ? revision : 'UNKNOWN'
   } catch {
-    return 'UNKNOWN'
+    const injected = process.env.SOURCE_REVISION
+    return injected && /^[0-9a-f]{40}$/.test(injected) ? injected : 'UNKNOWN'
   }
 }

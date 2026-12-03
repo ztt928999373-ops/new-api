@@ -80,7 +80,7 @@ export function CredentialManager(props: {
     resolver: zodResolver(schema),
     defaultValues: {
       name: '',
-      model: props.provider === 'bailian' ? 'qwen3.7-flash-2026-07-15' : '',
+      model: props.provider === 'bailian' ? 'qwen4-max' : '',
       key: '',
     },
   })
@@ -181,16 +181,13 @@ export function CredentialManager(props: {
     })
   })
   if (!canRead || (!props.channelId && !canWrite)) return null
+  let triggerLabel = 'Prepare secure OpenAI channel'
+  if (props.channelId) triggerLabel = 'Secure credential'
+  else if (props.provider === 'bailian') triggerLabel = 'Prepare secure Bailian channel'
   return (
     <>
       <Button variant='outline' size='sm' onClick={() => changeOpen(true)}>
-        {t(
-          props.channelId
-            ? 'Secure credential'
-            : props.provider === 'bailian'
-              ? 'Prepare secure Bailian channel'
-              : 'Prepare secure OpenAI channel'
-        )}
+        {t(triggerLabel)}
       </Button>
       <Dialog open={open} onOpenChange={changeOpen}>
         <DialogContent>
@@ -209,9 +206,6 @@ export function CredentialManager(props: {
                 : 'OpenAI connection test checks authentication only, not model availability.'
             )}
           </p>
-          {!channelId && props.provider === 'bailian' && (
-            <p>{t('Base URL')}: https://dashscope.aliyuncs.com</p>
-          )}
           {channelId && (
             <p>
               {t('Channel ID')}: {channelId}
@@ -262,7 +256,6 @@ export function CredentialManager(props: {
                     <Label htmlFor='secure-model'>{t('Model')}</Label>
                     <Input
                       id='secure-model'
-                      readOnly={props.provider === 'bailian'}
                       {...form.register('model', { required: true })}
                       required
                       maxLength={128}

@@ -105,6 +105,7 @@ func TestOpenAIPreparationFailsClosedWithoutResolver(t *testing.T) {
 }
 
 func TestBailianPreparationPersistsDisabledSingleModelWithoutEcho(t *testing.T) {
+	t.Setenv("BAILIAN_BASE_URL", "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
 	setupTaskPluginBindChannelTest(t)
 	dir := filepath.Join(t.TempDir(), "keys")
 	require.NoError(t, credentialcrypto.InitializeLocalDirectory(dir))
@@ -120,7 +121,7 @@ func TestBailianPreparationPersistsDisabledSingleModelWithoutEcho(t *testing.T) 
 	c, _ := gin.CreateTestContext(w)
 	c.Set("role", common.RoleRootUser)
 	c.Set("id", 1)
-	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/bailian-integration", strings.NewReader(`{"name":"pilot","model":"qwen3.7-flash-2026-07-15","key":"synthetic-pilot-key","base_url":"http://127.0.0.1","status":1,"group":"default"}`))
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/bailian-integration", strings.NewReader(`{"name":"pilot","model":"qwen4-max","key":"synthetic-pilot-key","status":1,"group":"default"}`))
 	c.Request.Header.Set("Content-Type", "application/json")
 	PrepareBailianIntegration(c)
 	require.Equal(t, http.StatusOK, w.Code)
@@ -128,10 +129,10 @@ func TestBailianPreparationPersistsDisabledSingleModelWithoutEcho(t *testing.T) 
 	require.NotContains(t, w.Body.String(), "synthetic-pilot-key")
 	var saved model.Channel
 	require.NoError(t, model.DB.First(&saved).Error)
-	require.Equal(t, "https://dashscope.aliyuncs.com", *saved.BaseURL)
+	require.Equal(t, "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", *saved.BaseURL)
 	require.Equal(t, "bailian-pilot", saved.Group)
 	require.Equal(t, common.ChannelStatusManuallyDisabled, saved.Status)
-	require.Equal(t, "qwen3.7-flash-2026-07-15", saved.Models)
+	require.Equal(t, "qwen4-max", saved.Models)
 	require.Empty(t, saved.Key)
 	require.NotEmpty(t, saved.CredentialRef)
 	for _, tc := range []struct {
@@ -139,6 +140,19 @@ func TestBailianPreparationPersistsDisabledSingleModelWithoutEcho(t *testing.T) 
 		mutate func(*model.Channel)
 	}{
 		{"valid", func(ch *model.Channel) {}},
+		{"bad_workspace_host", func(ch *model.Channel) {
+			v := "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com.evil.invalid/compatible-mode/v1"
+			ch.BaseURL = &v
+		}},
+		{"wrong_path", func(ch *model.Channel) {
+			v := "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v2"
+			ch.BaseURL = &v
+		}},
+		{"port", func(ch *model.Channel) {
+			v := "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com:443/compatible-mode/v1"
+			ch.BaseURL = &v
+		}},
+		{"query", func(ch *model.Channel) { v := *ch.BaseURL + "?redirect=evil"; ch.BaseURL = &v }},
 		{"http", func(ch *model.Channel) { v := "http://dashscope.aliyuncs.com"; ch.BaseURL = &v }},
 		{"suffix", func(ch *model.Channel) { v := "https://dashscope.aliyuncs.com.evil.invalid"; ch.BaseURL = &v }},
 		{"query", func(ch *model.Channel) { v := "https://dashscope.aliyuncs.com?x=y"; ch.BaseURL = &v }},
@@ -178,7 +192,7 @@ func TestBailianPreparationPersistsDisabledSingleModelWithoutEcho(t *testing.T) 
 	w = httptest.NewRecorder()
 	c, _ = gin.CreateTestContext(w)
 	c.Set("id", 1)
-	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/bailian-integration", strings.NewReader(`{"name":"rollback","model":"qwen3.7-flash-2026-07-15","key":"synthetic-rollback"}`))
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/bailian-integration", strings.NewReader(`{"name":"rollback","model":"qwen4-max","key":"synthetic-rollback"}`))
 	c.Request.Header.Set("Content-Type", "application/json")
 	PrepareBailianIntegration(c)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
@@ -192,10 +206,11 @@ func TestBailianPreparationPersistsDisabledSingleModelWithoutEcho(t *testing.T) 
 
 func TestBailianPreparationRejectsInvalidCredentialsWithoutEcho(t *testing.T) {
 	for _, body := range []string{
-		`{"name":"pilot","model":"one,two","key":"synthetic-secret"}`,
-		`{"name":"pilot","model":"one","key":"synthetic-secret\nsecond"}`,
-		`{"name":"pilot","model":"one","key":""}`,
-		`{"name":"pilot","model":"one","key":123}`,
+		`{"name":"pilot","model":"one,two","key":"synthetic-secret","base_url":"https://dashscope.aliyuncs.com"}`,
+		`{"name":"pilot","model":"one","key":"synthetic-secret\nsecond","base_url":"https://dashscope.aliyuncs.com"}`,
+		`{"name":"pilot","model":"one","key":"","base_url":"https://dashscope.aliyuncs.com"}`,
+		`{"name":"pilot","model":"one","key":123,"base_url":"https://dashscope.aliyuncs.com"}`,
+		`{"name":"pilot","model":"qwen4-max","key":"synthetic-secret","base_url":"https://dashscope.aliyuncs.com.evil.invalid"}`,
 	} {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -213,7 +228,7 @@ func TestBailianPreparationFailsClosedWithoutResolver(t *testing.T) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Set("id", 1)
-	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/bailian-integration", strings.NewReader(`{"name":"pilot","model":"qwen3.7-flash-2026-07-15","key":"synthetic-unavailable"}`))
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/bailian-integration", strings.NewReader(`{"name":"pilot","model":"qwen4-max","key":"synthetic-unavailable","base_url":"https://dashscope.aliyuncs.com"}`))
 	c.Request.Header.Set("Content-Type", "application/json")
 	PrepareBailianIntegration(c)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)

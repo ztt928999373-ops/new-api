@@ -198,7 +198,7 @@ test.each([
   }
 )
 
-test('Bailian creation uses its own protected endpoint and fixed model without a probe', async () => {
+test('Bailian creation uses the protected endpoint with the configured instance endpoint and no probe', async () => {
   vi.mocked(api.request)
     .mockResolvedValueOnce({ data: { success: true, data: { id: 43 } } })
     .mockResolvedValueOnce({
@@ -210,8 +210,7 @@ test('Bailian creation uses its own protected endpoint and fixed model without a
     })
   mount(undefined, 'bailian')
   fireEvent.click(screen.getByText('Prepare secure Bailian channel'))
-  expect(screen.getByLabelText('Model')).toHaveValue('qwen3.7-flash-2026-07-15')
-  expect(screen.getByLabelText('Model')).toHaveAttribute('readonly')
+  expect(screen.getByLabelText('Model')).toHaveValue('qwen4-max')
   fireEvent.change(screen.getByLabelText('Name'), {
     target: { value: 'synthetic-bailian' },
   })
@@ -226,7 +225,7 @@ test('Bailian creation uses its own protected endpoint and fixed model without a
     expect.objectContaining({
       url: '/api/channel/bailian-integration',
       data: expect.objectContaining({
-        model: 'qwen3.7-flash-2026-07-15',
+        model: 'qwen4-max',
         key: 'synthetic-bailian-secret',
       }),
     })

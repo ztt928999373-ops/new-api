@@ -119,29 +119,65 @@ ssh -N -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
 ## 4. 备份、重启与恢复
 
 ```bash
-# 在维护窗口停止 app 保证 app 卷和数据库属于同一停止窗口；PG 不停
+# 仅首次准备时，在独立秘密管理器外的受控管理机生成 32 字节 keyring 备份密钥，
+# 将其安全导入独立秘密管理器。维护时仅将其临时落盘为 0600 文件。
+# umask 077; openssl rand -out /secure/offline/keyring-backup.key 32; chmod 600 /secure/offline/keyring-backup.key
+# 该密钥不得放在 state、备份目录、同一云账号的对象存储或同一恢复介质中。
+# 单独生成 age X25519 identity；加密只需公钥，identity 私钥应进入独立离线秘密库。
+# age-keygen -o /secure/offline/backup.agekey; chmod 600 /secure/offline/backup.agekey
+export AGE_RECIPIENT="$(age-keygen -y /secure/offline/backup.agekey)"
+export PRIVATE_KEYRING_BACKUP_KEY=/secure/offline/keyring-backup.key
+# 在维护窗口停止 app，冻结写入后统一备份数据库、app-data、配置和 keyring。
 bash deploy/private/manage.sh stop-app "$state"
-bash deploy/private/manage.sh backup "$state"
-# 审阅成功输出；应用保持停止以进行一致性维护
-# 按审核后的30天/200 MiB策略清理应用持久化日志文件；仅操作该 state 的 app-data 卷
-bash deploy/private/manage.sh prune-logs "$state"
-# 按需恢复服务
-bash deploy/private/manage.sh restart "$state"
-# 或对两个容器都停机（卷保留）
-# bash deploy/private/manage.sh stop "$state"
+backup_output=$(bash deploy/private/manage.sh backup "$state")
+printf '%s\n' "$backup_output"
+# 外层加密使用 age X25519；AGE_RECIPIENT 是独立备份公钥，私钥只存于独立离线秘密库。
+# 单独生成 age identity 并登记其公钥；不要把 identity 与 keyring-backup.key 放在同一恢复介质。
+backup=$(printf '%s\n' "$backup_output" | sed -n 's/^Backup complete: \(.*\) (contains secrets; encrypt before transfer)$/\1/p')
+test -n "$backup"
+archive="$backup.tar.zst.age"
+set -o pipefail
+tar --zstd -C "$(dirname "$backup")" -cf - "$(basename "$backup")" | age -r "$AGE_RECIPIENT" -o "$archive"
+age -d -i /secure/offline/backup.agekey "$archive" | tar --zstd -tf - >/dev/null
+sha256sum "$archive" > "$archive.sha256"
+# 仅传输 .age、其公开 SHA-256 和不含密钥的版本/恢复说明；传输前确认密文可读取。
 ```
 
-该单库备份包含 custom `pg_dump`、应用数据/日志目录、配套 `.env`、版本及校验和。引导角色由原镜像初始化脚本重新生成，不是全 PG 集群备份。不并行变更设置或从其他入口写库；不要复制运行中的 PGDATA。只把拥有 `SHA256SUMS` 且校验通过的目录作为备份候选。备份包含会话秘密和潜在用户数据：先加密再离机传输，定期演练恢复；不要把备份和解密密钥保存在同一处。保留事前已验证的原始 GHCR digest，或用 `docker image save` 将实际本地镜像随加密备份另存，以便恢复可验证的镜像 ID；仅重新构建同 SHA 不保证得到原镜像 ID。
+备份目录包含 PostgreSQL custom-format `pg_dump`、`/data` 应用数据/日志 tar、`.env`（DB 密码、Session/CRYPTO secrets）、AES-256-GCM 加密的 `supplier.ring.enc`、`versions.txt` 和 `SHA256SUMS`。整个目录必须再以 age X25519 加密为单一 `.tar.zst.age` 文件；检查和归档明文只留在受控维护机，验证密文可解密并通过 tar 读取后，才允许异地传输。age identity 私钥与 32 字节 keyring 备份密钥分别保管，且都不得与密文放在同一处。`SHA256SUMS` 检查备份目录内文件；外部 `.sha256` 仅校验传输完整性，两者都不能替代 age 认证。Keyring 备份格式带固定魔数和格式版本，使用独立 32 字节密钥；恢复会先验证格式与认证标签、应用镜像源码/Manifest/Config、PostgreSQL 镜像和所有文件哈希，再将 ring 写入新 state 并轮换 active KEK。错误密钥、损坏、权限不合格、未知版本或不匹配镜像均失败关闭。备份密钥文件必须由操作者通过秘密管理器生成，owner-only `0600`，且放在活动 state 和备份目录之外；不生成到普通报告、Git、镜像或 CI。恢复后的旧历史 KEK 保留用于解密既有供应商凭据，新 active KEK 用于后续加密。严禁复制运行中的 `PGDATA`，不要在备份窗口从其他入口并发写库。
+
+此为应用数据库单库逻辑备份，不是 PostgreSQL 集群/全局角色备份；应用角色由固定 PostgreSQL 初始化脚本在新实例生成。目标端必须使用相同固定应用 Manifest/Config Digest 和备份声明的 PostgreSQL 精确摘要，且目标业务版本必须兼容原 schema。备份保留用户、管理员、API Key、余额、渠道密文和业务设置；供应商密文只有与对应 keyring 一起恢复才可解密。备份目录内的哈希只用于完整性检查，不证明来源可信。加密前，先确认全量集合齐备并通过 SHA256 校验；外层加密后再单独核验密文哈希/对象版本。
 
 ```bash
-# 原实例仍保留；新项目的私有端口与原实例不同
-# TRUSTED_BACKUP 为本方生成、已认证来源、已解密且权限 0700/0600 的完整目录
+# 在新主机先安装经批准的 Docker，导入并校验完全相同的固定应用镜像和 PostgreSQL digest。
+# 先校验密文传输哈希，再由独立 identity 解密到 0700 目录。
+sha256sum -c "$archive.sha256"
+mkdir -m 700 -- "$restore_parent/decrypted"
+age -d -i /secure/offline/backup.agekey "$archive" | tar --zstd -xf - -C "$restore_parent/decrypted"
+backup="$restore_parent/decrypted/$(basename "${archive%.tar.zst.age}")"
+( cd -- "$backup" && sha256sum -c SHA256SUMS )
+# 通过秘密管理器单独提供 PRIVATE_KEYRING_BACKUP_KEY（owner-only 0600）。
 new_state="$HOME/.local/state/suanjie/recovery-01"
 bash deploy/private/manage.sh restore "$new_state" "$TRUSTED_BACKUP" 3001
+# restore 只载入到新卷，不启动 app。校验成功后才启动并执行私有验收。
 bash deploy/private/manage.sh start "$new_state"
 ```
 
-恢复只写入全新卷且不启动 app；`start` 是另一步。先通过独立 SSH 隧道验证恢复的登录、关闭注册/支付状态和预期数据，再由所有者切换，避免两套实例并发服务。脚本不会覆盖原卷、自动删生产卷或降级数据库。失败可能留有部分恢复卷；保留并调查，不重用作干净恢复。回滚使用升级前的镜像、部署配置、经过验证的配套备份恢复到新项目；不得把旧镜像直接指向已迁移卷。校验和仅证明完整性，不证明来源可信，切勿恢复不可信 dump 或 tar。
+标准跨服务器迁移顺序：
+
+1. 设定维护窗口，记录原实例、固定镜像摘要、部署工具 SHA、PostgreSQL 摘要、供应商 IP 白名单和当前流量入口；通知用户并停止写入。
+2. `manage.sh stop-app` 后执行 `manage.sh backup`。核对产物包含上述六个必需数据/清单文件，验证 `SHA256SUMS`，并记录备份时间、来源主机和文件清单（不得记录秘密内容）。
+3. 在本地受控环境对完整备份目录执行外层加密，再上传至异地私有存储。Keyring 文件已独立加密，但外层加密仍必须保护 `.env`、数据库及应用数据。至少将外层解密密钥与 keyring 备份密钥分开存储和授权。
+4. 在目标云恢复相同固定 app image digest、Config Digest 和 PostgreSQL digest；创建全新 state/卷，解密至私有目录并运行 `manage.sh restore`。设置相同的 `PRIVATE_KEYRING_BACKUP_KEY` 到安全文件；不要覆盖旧 state，不要让源、目标同时接受业务写入。
+5. 执行 `manage.sh start` 后，通过 SSH 隧道验证管理员登录、用户与 API Key、余额、渠道、供应商密文可解密、注册/充值/支付关闭、数据库健康、持久化、日志及网络绑定。供应商密钥本身不得输出；完成只读密钥解析探针即可，不发真实模型请求。
+6. 新主机出站 IP 变化时，在供应商控制台将新 IP 加入白名单并验证 DNS/TLS/HTTPS；在确认新实例完成验收前保留旧 IP（若平台限额不允许双 IP，必须停写并安排原子切换），完成后再移除旧 IP。
+7. 当前为私有 SSH 隧道部署，不存在已批准的 Cloudflare 源站。若未来启用 Cloudflare，先以隧道或受限临时路径验收新源站，再降低 DNS TTL、切换源站/隧道配置并验证 TLS、代理可信边界和健康检查；保留旧源站与原配置至观察期结束。不得为切换临时开放业务端口。
+8. 若新主机在切流前失败，保留证据并继续使用旧主机。切流后若目标端尚无写入，可停目标并恢复旧入口；若目标端已产生新写入，不得直接回切旧数据库造成数据丢失，先冻结两端写入、导出/对账增量并由所有者确认恢复点，再决定回切或修复目标端。该工具不提供跨主机双写、复制或自动反向同步。
+
+自动异地备份后续方案：以维护窗口 cold backup 或一致性逻辑快照为源；生成包含完整文件清单、版本和 SHA 的不可变任务目录；先执行外层客户端加密，再用仅允许写入专用前缀的短期云身份上传到私有对象存储。启用服务端版本控制、对象锁/WORM（在保留策略审核后）、生命周期和最小权限；禁止公开 ACL。加密密钥采用独立 KMS/秘密管理器托管并设置双人恢复流程，不能与备份放在同一云账号/故障域。定期执行异地抽样下载、完整性检查和隔离恢复演练，并告警备份年龄、上传失败、容量及恢复失败。自动任务不得把密钥、明文备份、`.env` 或完整路径写入 CI/聊天日志。
+
+密钥轮换：先在秘密管理器生成新的随机 32 字节 keyring 备份密钥；用旧密钥完成当前一份可恢复备份，再用新密钥生成并隔离恢复验证另一份备份。确认新密钥可恢复后切换自动任务并记录密钥版本标识（不记录密钥值）。旧密钥至少保留至所有旧密钥加密的备份超过保留期且恢复演练通过，再由双人审批销毁。应用 keyring 自身的 KEK 轮换是不同操作，不等于备份密钥轮换。
+
+恢复只写入新卷，不覆盖原卷、不自动删除源数据、不做数据库降级。启动前必须审核私有配置；恢复后再次确认管理员和关键业务状态，保持注册、充值、支付关闭。失败时保留目标 state 调查，勿复用部分恢复卷。`HOST_INSTALLATION_ROLLBACK` 仍是独立状态，不因数据库恢复成功而变更。
 
 ## 5. 许可证与验收边界
 

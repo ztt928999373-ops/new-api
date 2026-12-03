@@ -32,6 +32,11 @@ var builtinBillingExpr = map[string]string{
 	"deepseek-v4-flash":            deepSeekFlashExpr,
 	"deepseek-v4-flash-vision-exp": deepSeekFlashExpr,
 	"deepseek-v4-pro":              deepSeekPeak + ` ? tier("peak", p * 1.32 + cr * 0.044 + c * 3.96) : tier("off_peak", p * 0.66 + cr * 0.022 + c * 1.98)`,
+	// https://help.aliyun.com/zh/model-studio/qwen4-max (Beijing): CNY 10/1M
+	// input, 30/1M output, 0.5/1M cache reads, 12.5/1M 5m writes, and
+	// 20/1M 1h writes. Convert CNY to USD using the project's fixed
+	// 7.3 CNY/USD billing basis; do not interpret CNY prices as USD.
+	"qwen4-max": `tier("standard", p * (10 / 7.3) + cr * (0.5 / 7.3) + cc * (12.5 / 7.3) + cc1h * (20 / 7.3) + c * (30 / 7.3))`,
 	// The Search and Fetch API routing names: $0.75 per 1,000 successful
 	// requests each, the same pricing page. The calls carry no tokens.
 	constant.DeepSeekSearchModel: `tier("request", fixed(0.00075))`,

@@ -153,6 +153,34 @@ func TestImageModelBuiltinPricesAndOverrides(t *testing.T) {
 	}
 }
 
+func TestQwen4MaxBeijingBillingIncludesCacheLifetimes(t *testing.T) {
+	expression, ok := billing_setting.GetBuiltinBillingExpr("qwen4-max")
+	require.True(t, ok)
+	usage := &dto.Usage{
+		PromptTokens: 1_000_000, CompletionTokens: 200_000,
+		UsageSemantic: dto.BillingUsageSemanticBailianQwen4Max,
+		PromptTokensDetails: dto.InputTokenDetails{
+			CachedTokens:     400_000,
+			CacheWriteTokens: 600_000,
+			CacheWriteTokensDetails: &dto.CacheWriteTokenDetails{
+				TTL5mTokens: 300_000,
+				TTL1hTokens: 300_000,
+			},
+		},
+	}
+	params := service.BuildTieredTokenParams(usage, false, billingexpr.UsedVars(expression))
+	assert.Equal(t, float64(0), params.P)
+	assert.Equal(t, float64(400_000), params.CR)
+	assert.Equal(t, float64(300_000), params.CC)
+	assert.Equal(t, float64(300_000), params.CC1h)
+
+	result, err := billingexpr.ComputeTieredQuotaWithRequest(&billingexpr.BillingSnapshot{
+		ExprString: expression, ExprHash: billingexpr.ExprHashString(expression), GroupRatio: 1, QuotaPerUnit: 500_000,
+	}, params, billingexpr.RequestInput{})
+	require.NoError(t, err)
+	assert.Equal(t, 1_092_466, result.ActualQuotaAfterGroup)
+}
+
 // DeepSeek prices are peak/off-peak expressions in USD per 1M tokens; peak is
 // twice off-peak. The same usage settles to the same quota from a Chat,
 // Responses or Anthropic response, and the Search/Fetch routing names cost

@@ -85,11 +85,11 @@ func PrepareBailianIntegration(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid request"})
 		return
 	}
-	if input.Model != "qwen3.7-flash-2026-07-15" {
+	baseURL := service.ConfiguredBailianBaseURL()
+	if !service.BailianModelAllowed(input.Model) || baseURL == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid request"})
 		return
 	}
-	baseURL := "https://dashscope.aliyuncs.com"
 	store := service.ConfiguredCredentialStore()
 	if store == nil || c.GetInt("id") <= 0 {
 		credentialFailure(c)

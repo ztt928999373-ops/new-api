@@ -7,10 +7,14 @@ import (
 )
 
 var sourceCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+var sourceRevision string
 
 // BuildSourceRevision uses compiler-recorded VCS data, never VERSION or an
 // operator-supplied environment variable. Missing or modified sources are unknown.
 func BuildSourceRevision() string {
+	if sourceCommitPattern.MatchString(sourceRevision) {
+		return sourceRevision
+	}
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		return "UNKNOWN"

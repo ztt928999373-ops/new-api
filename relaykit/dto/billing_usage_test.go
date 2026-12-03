@@ -78,7 +78,7 @@ func TestImageCacheDetailsSurviveUsageSnapshots(t *testing.T) {
 
 func TestCacheWriteTTLDetailsSurviveUsageSnapshots(t *testing.T) {
 	var original Usage
-	require.NoError(t, kitutil.Unmarshal([]byte(`{"input_tokens":12000,"input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}}`), &original))
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"input_tokens":12000,"input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000,"ttl_5m_tokens":2000,"ttl_1h_tokens":3000}}}`), &original))
 	billing := NewOpenAIResponsesBillingUsage(&original)
 	require.NotNil(t, billing)
 	original.InputTokensDetails.CacheWriteTokensDetails.TTL12hTokens = 99
@@ -93,18 +93,20 @@ func TestCacheWriteTTLDetailsSurviveUsageSnapshots(t *testing.T) {
 	// earlier value, and the merged split is detached from both inputs.
 	current := &Usage{InputTokensDetails: &InputTokenDetails{CacheWriteTokensDetails: &CacheWriteTokenDetails{TTL30mTokens: 3000}}}
 	var incoming Usage
-	require.NoError(t, kitutil.Unmarshal([]byte(`{"input_tokens_details":{"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":4000}}}`), &incoming))
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"input_tokens_details":{"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":4000,"ttl_5m_tokens":2000,"ttl_1h_tokens":3000}}}`), &incoming))
 	merged := MergeUsageNonZero(current, &incoming)
-	assert.Equal(t, &CacheWriteTokenDetails{TTL30mTokens: 3000, TTL12hTokens: 4000}, merged.InputTokensDetails.CacheWriteTokensDetails)
+	assert.Equal(t, &CacheWriteTokenDetails{TTL30mTokens: 3000, TTL12hTokens: 4000, TTL5mTokens: 2000, TTL1hTokens: 3000}, merged.InputTokensDetails.CacheWriteTokensDetails)
 	incoming.InputTokensDetails.CacheWriteTokensDetails.TTL12hTokens = 9
 	assert.Equal(t, 4000, merged.InputTokensDetails.CacheWriteTokensDetails.TTL12hTokens)
 	encoded, err := kitutil.Marshal(merged)
 	require.NoError(t, err)
-	assert.Contains(t, string(encoded), `"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}`)
+	assert.Contains(t, string(encoded), `"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000,"ttl_5m_tokens":2000,"ttl_1h_tokens":3000}`)
 
 	// Billing never takes more 12h writes than the reported write total.
 	assert.Equal(t, 7000, InputTokenDetails{CacheWriteTokens: 7000, CacheWriteTokensDetails: &CacheWriteTokenDetails{TTL12hTokens: 9000}}.CacheWrite12hTokens())
 	assert.Zero(t, InputTokenDetails{CacheWriteTokens: 7000, CacheWriteTokensDetails: &CacheWriteTokenDetails{TTL12hTokens: -1}}.CacheWrite12hTokens())
+	assert.Equal(t, 3000, InputTokenDetails{CacheWriteTokens: 7000, CacheWriteTokensDetails: &CacheWriteTokenDetails{TTL1hTokens: 3000}}.CacheWrite1hTokens())
+	assert.Zero(t, InputTokenDetails{CacheWriteTokens: 7000, CacheWriteTokensDetails: &CacheWriteTokenDetails{TTL1hTokens: -1}}.CacheWrite1hTokens())
 }
 
 func TestNewEstimatedGeminiChatBillingUsage(t *testing.T) {

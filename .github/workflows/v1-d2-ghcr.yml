@@ -84,6 +84,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           docker buildx build --platform linux/amd64 --provenance=false --load \
+            --build-arg "SOURCE_REVISION=$RELEASE_SHA" \
             --label "org.opencontainers.image.revision=$RELEASE_SHA" \
             --label "org.opencontainers.image.version=sha-$RELEASE_SHA" \
             --label 'org.opencontainers.image.source=https://github.com/ztt928999373-ops/new-api' \
@@ -120,6 +121,7 @@ jobs:
           set -euo pipefail
           printf attempted > /tmp/d2-push-attempted
           docker buildx build --platform linux/amd64 --provenance=false \
+            --build-arg "SOURCE_REVISION=$RELEASE_SHA" \
             --label "org.opencontainers.image.revision=$RELEASE_SHA" \
             --label "org.opencontainers.image.version=sha-$RELEASE_SHA" \
             --label 'org.opencontainers.image.source=https://github.com/ztt928999373-ops/new-api' \

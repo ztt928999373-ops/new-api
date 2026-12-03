@@ -21,6 +21,27 @@ export COMPOSE_DISABLE_ENV_FILE=1
 die() { echo "$*" >&2; exit 1; }
 docker_local() { docker --host unix:///var/run/docker.sock "$@"; }
 
+check_keyring_backup_key() {
+	local key_file=${PRIVATE_KEYRING_BACKUP_KEY:-} key_real
+	[[ $key_file == /* && -f $key_file && ! -L $key_file && -O $key_file && $(stat -c %a "$key_file") == 600 && $(stat -c %s "$key_file") == 32 ]] \
+        || die 'Set PRIVATE_KEYRING_BACKUP_KEY to an owner-only 32-byte key file (0600), stored outside deployment and backup directories.'
+	key_real=$(realpath -e -- "$key_file")
+	[[ $key_real != "$repo"/* && $key_real != "$state"/* && ( -z ${backup:-} || $key_real != "$backup"/* ) ]] \
+		|| die 'Keep the keyring backup key outside the source tree, deployment state and backup directories.'
+}
+
+run_keyring_backup() {
+    local mode=$1 ring_dir=$2 backup_dir=$3
+    check_keyring_backup_key
+    docker_local run --rm --pull never --platform linux/amd64 --network none --read-only \
+        --cap-drop ALL --security-opt no-new-privileges \
+        --mount "type=bind,src=$ring_dir,dst=/keys" \
+        --mount "type=bind,src=$backup_dir,dst=/backup" \
+        --mount "type=bind,src=$PRIVATE_KEYRING_BACKUP_KEY,dst=/run/secrets/keyring-backup-key,readonly" \
+        --entrypoint /new-api "$image" ops "keyring-$mode" --state /keys \
+        --key-backup /backup/supplier.ring.enc --key-file /run/secrets/keyring-backup-key
+}
+
 check_docker() {
     [[ $(uname -s):$(uname -m) == Linux:x86_64 ]] || die 'Linux amd64 required.'
     local engine compose_version
@@ -101,31 +122,44 @@ new_state() {
     {
         printf 'PRIVATE_PROJECT=suanjie-%s-%s\n' "$mode" "$project_suffix"
         printf 'PRIVATE_POSTGRES_IMAGE=%s\nPRIVATE_PORT=%s\n' "$pg" "$port"
+        printf 'PRIVATE_BAILIAN_ALLOWED_MODELS=qwen3.7-flash-2026-07-15,qwen4-max\n'
+        printf 'PRIVATE_BAILIAN_BASE_URL=https://dashscope.aliyuncs.com\n'
         for name in DB_ADMIN_PASSWORD DB_PASSWORD SESSION_SECRET CRYPTO_SECRET; do
             value=$(openssl rand -hex 32)
             [[ $value =~ ^[0-9a-f]{64}$ ]] || die 'Could not generate a secret.'
             printf 'PRIVATE_%s=%s\n' "$name" "$value"
         done
     } > "$state/.env"
+    mkdir -m 700 -- "$state/keyring"
+    docker_local run --rm --pull never --platform linux/amd64 --network none --read-only \
+        --cap-drop ALL --security-opt no-new-privileges \
+        --mount "type=bind,src=$state/keyring,dst=/keys" \
+        --entrypoint /new-api "$image" ops keyring-init --state /keys >/dev/null \
+        || die 'Could not initialize the private supplier keyring.'
 }
 
 load_state() {
-    local envfile=$1 line key val secret
+    local envfile=$1 line key val secret allowed_models
     local -A entries=() seen_secrets=()
 
     [[ -f $envfile && ! -L $envfile && -O $envfile && $(stat -c %a "$envfile") == 600 ]] || die 'Private .env must be an owner-only regular file (0600).'
     while IFS= read -r line || [[ -n $line ]]; do
-        [[ $line =~ ^(PRIVATE_[A-Z_]+)=([0-9a-zA-Z./:@-]+)$ ]] || die 'Invalid private state format.'
+        [[ $line =~ ^(PRIVATE_[A-Z_]+)=([0-9a-zA-Z./:@,-]+)$ ]] || die 'Invalid private state format.'
         key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
         [[ ! -v entries[$key] ]] || die 'Duplicate private state field.'
         entries[$key]=$val
     done < "$envfile"
-    [[ ${#entries[@]} == 7 ]] || die 'Incomplete private state.'
+    [[ ${#entries[@]} -ge 7 && ${#entries[@]} -le 9 ]] || die 'Incomplete private state.'
     project=${entries[PRIVATE_PROJECT]:-}
     pg_image=${entries[PRIVATE_POSTGRES_IMAGE]:-}
     [[ $project =~ ^suanjie-(private|smoke)-[0-9a-f]{16}$ ]] || die 'Unexpected project name.'
     validate_pg "$pg_image"
     validate_port "${entries[PRIVATE_PORT]:-}"
+    allowed_models=${entries[PRIVATE_BAILIAN_ALLOWED_MODELS]:-qwen3.7-flash-2026-07-15,qwen4-max}
+    [[ $allowed_models =~ ^[a-z0-9._-]+(,[a-z0-9._-]+)*$ ]] || die 'Invalid managed Bailian model allowlist.'
+    bailian_base_url=${entries[PRIVATE_BAILIAN_BASE_URL]:-https://dashscope.aliyuncs.com}
+    [[ $bailian_base_url == https://dashscope.aliyuncs.com ||
+       $bailian_base_url =~ ^https://ws-[a-z0-9]{16}\.cn-beijing\.maas\.aliyuncs\.com/compatible-mode/v1$ ]] || die 'Invalid managed Bailian instance endpoint.'
     for key in DB_ADMIN_PASSWORD DB_PASSWORD SESSION_SECRET CRYPTO_SECRET; do
         secret=${entries[PRIVATE_$key]:-}
         [[ $secret =~ ^[0-9a-f]{64}$ && ! -v seen_secrets[$secret] ]] || die 'Invalid or reused secret in private state.'
@@ -150,12 +184,17 @@ validate_plan() {
         permissions=$(stat -c %a "$here/$path")
         (( 8#$permissions & 4 )) || die "Non-secret container asset must be readable by its container user: $path"
     done
+    [[ -f $PRIVATE_KEYRING_FILE && ! -L $PRIVATE_KEYRING_FILE && -O $PRIVATE_KEYRING_FILE && $(stat -c %a "$PRIVATE_KEYRING_FILE") == 600 ]] || die 'Supplier keyring must be an owner-only regular file (0600).'
     # Render only into the local verifier; never print the interpolated plan.
-    compose config --format json | jq -e --arg mode "$mode" '
+    compose config --format json | jq -e --arg mode "$mode" --arg keyring "$PRIVATE_KEYRING_FILE" --arg bailian "$bailian_base_url" '
         .networks.database.internal == true and
         .networks.database.driver_opts["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated" and
         (.services.db.networks | keys) == ["database"] and
         (.services.db.ports // []) == [] and
+        .services.app.environment.SUPPLIER_CREDENTIAL_KEYRING_PATH == "/run/credentials/supplier.ring" and
+        .services.app.environment.SUPPLIER_CREDENTIAL_ENVIRONMENT == "production" and
+        .services.app.environment.BAILIAN_BASE_URL == $bailian and
+        (.services.app.volumes | any(.type == "bind" and .source == $keyring and .target == "/run/credentials/supplier.ring" and .read_only == true)) and
         .services.app.environment.REDIS_CONN_STRING == "" and
         .services.app.environment.BATCH_UPDATE_ENABLED == "false" and
         .services.app.environment.SESSION_COOKIE_SECURE == "false" and
@@ -179,6 +218,18 @@ check_pg17() {
     minor=${minor%%-*}
     [[ $version =~ ^17[0-9]{4}$ ]] && (( 10#$version == 170000 + 10#$minor )) || die 'Running PostgreSQL version does not match the pinned tag.'
     echo "PG_SERVER_VERSION_NUM=$version"
+}
+
+ensure_legacy_state_has_no_managed_credentials() {
+    local column_count credential_count
+    column_count=$(compose exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -Atqc "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '\''channels'\'' AND column_name = '\''credential_ref'\''"') \
+        || die 'Could not verify legacy managed-credential state.'
+    [[ $column_count =~ ^[01]$ ]] || die 'Could not verify legacy managed-credential state.'
+    [[ $column_count == 0 ]] && return 0
+    credential_count=$(compose exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec psql -X -w -h 127.0.0.1 -U suanjie -d suanjie -Atqc "SELECT count(*) FROM channels WHERE credential_ref <> '\'''\''"') \
+        || die 'Could not verify legacy managed-credential state.'
+    [[ $credential_count =~ ^[0-9]+$ ]] || die 'Could not verify legacy managed-credential state.'
+    [[ $credential_count == 0 ]] || die 'Supplier keyring is missing while managed credentials are referenced; refusing an incomplete backup.'
 }
 
 require_fresh_project() {
@@ -216,6 +267,7 @@ case $action in
         [[ $# -ge 3 && $# -le 4 ]] || die 'Supply new state path and approved PostgreSQL reference.'
         mode=private
         [[ $action != smoke ]] || mode=smoke
+        check_app_image
         new_state "$mode" "$3" "${4:-3000}"
         ;;
     restore)
@@ -230,24 +282,48 @@ case $action in
         for file in database.dump app-data.tar secrets.env versions.txt SHA256SUMS; do
             [[ -f $backup/$file && ! -L $backup/$file && -O $backup/$file && $(stat -c %a "$backup/$file") == 600 ]] || die 'Backup file is missing or not owner-only.'
         done
-        [[ $(wc -l < "$backup/versions.txt") == 5 ]] || die 'Backup version manifest has an invalid line count.'
+        version_count=$(wc -l < "$backup/versions.txt")
+        [[ $version_count == 5 || $version_count == 7 ]] || die 'Backup version manifest has an invalid line count.'
         mapfile -t backup_version_lines < "$backup/versions.txt"
         [[ ${backup_version_lines[0]} == "SOURCE_REVISION=$revision" &&
            ${backup_version_lines[1]} == "APP_IMAGE_REF=$image" &&
            ${backup_version_lines[2]} =~ ^DEPLOY_TOOL_REVISION=[0-9a-f]{40}$ &&
            ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
-           ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]] || die 'Backup requires valid original source, image and database identities.'
+           ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]] || die 'Backup requires valid original source, image, database and runtime identities.'
+        if [[ $version_count == 7 ]]; then
+            [[ ${backup_version_lines[5]} == 'KEYRING_BACKUP_FORMAT=1' &&
+               ${backup_version_lines[6]} == "APP_CONFIG_DIGEST=$config_digest" ]] || die 'Backup keyring or application config identity is invalid.'
+            [[ -f $backup/supplier.ring.enc && ! -L $backup/supplier.ring.enc && -O $backup/supplier.ring.enc && $(stat -c %a "$backup/supplier.ring.enc") == 600 ]] || die 'Encrypted keyring backup is missing or not owner-only.'
+            check_keyring_backup_key
+        fi
         approved_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}" || die 'Backup image ID is not an approved runtime identity for the pinned manifest.'
         # Recompute only the fixed files, rather than opening arbitrary paths from a manifest.
-        [[ $(cd -- "$backup"; sha256sum database.dump app-data.tar secrets.env versions.txt) == "$(cat "$backup/SHA256SUMS")" ]] || die 'Backup checksums do not match.'
+        backup_files=(database.dump app-data.tar secrets.env versions.txt)
+        [[ $version_count != 7 ]] || backup_files+=(supplier.ring.enc)
+        backup_checksums=$(cd -- "$backup"; sha256sum "${backup_files[@]}")
+        [[ $backup_checksums == "$(cat "$backup/SHA256SUMS")" ]] || die 'Backup checksums do not match.'
         suffix=$(openssl rand -hex 8)
         mkdir -m 700 -- "$state"
         sed -e "s/^PRIVATE_PROJECT=.*/PRIVATE_PROJECT=suanjie-private-$suffix/" \
             -e "s/^PRIVATE_PORT=.*/PRIVATE_PORT=${4:-3000}/" "$backup/secrets.env" > "$state/.env"
+        mkdir -m 700 -- "$state/keyring"
         ;;
     *) [[ $# == 2 ]] || die 'Expected only the private state path.' ;;
 esac
 [[ -d $state && ! -L $state && -O $state && $(stat -c %a "$state") == 700 ]] || die 'State must be an owner-only directory (0700).'
+PRIVATE_KEYRING_FILE="$state/keyring/supplier.ring"
+export PRIVATE_KEYRING_FILE
+if [[ $action == restore ]]; then
+	if [[ ${version_count:-0} == 7 ]]; then
+		run_keyring_backup restore "$state/keyring" "$backup"
+	else
+		docker_local run --rm --pull never --platform linux/amd64 --network none --read-only \
+			--cap-drop ALL --security-opt no-new-privileges \
+			--mount "type=bind,src=$state/keyring,dst=/keys" \
+			--entrypoint /new-api "$image" ops keyring-init --state /keys >/dev/null \
+			|| die 'Could not initialize an empty keyring for a legacy backup.'
+	fi
+fi
 exec 9< "$state"
 flock -n 9 || die 'Another operation is using this state.'
 load_state "$state/.env"
@@ -346,15 +422,32 @@ case $action in
         app_image_id=$(docker_local inspect --format '{{.Image}}' "$app_id")
         [[ $app_image_id == "$runtime_image_id" ]] || die 'Stopped app and approved image digest differ.'
         check_pg17
+        if [[ -e $state/keyring/supplier.ring || -L $state/keyring/supplier.ring ]]; then
+            [[ -f $state/keyring/supplier.ring && ! -L $state/keyring/supplier.ring && -O $state/keyring/supplier.ring && $(stat -c %a "$state/keyring/supplier.ring") == 600 ]] || die 'Supplier keyring permissions are invalid.'
+        else
+            ensure_legacy_state_has_no_managed_credentials
+        fi
         backup=$(mktemp -d "$state/backup-XXXXXXXXXX")
         compose exec -T db sh -eu -c 'export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec pg_dump -w -h 127.0.0.1 -U suanjie -d suanjie --format=custom --no-owner --no-acl' > "$backup/database.dump"
         compose exec -T db pg_restore --list < "$backup/database.dump" >/dev/null
         compose run --no-deps --rm -T --entrypoint tar app -C /data -cf - . > "$backup/app-data.tar"
         tar -tf "$backup/app-data.tar" >/dev/null
         cp -- "$state/.env" "$backup/secrets.env"
+        backup_files=(database.dump app-data.tar secrets.env versions.txt)
+        if [[ -f $state/keyring/supplier.ring ]]; then
+            check_keyring_backup_key
+            run_keyring_backup backup "$state/keyring" "$backup"
+            backup_keyring_format=1
+            backup_files+=(supplier.ring.enc)
+        else
+            backup_keyring_format=0
+        fi
         printf 'SOURCE_REVISION=%s\nAPP_IMAGE_REF=%s\nDEPLOY_TOOL_REVISION=%s\nPOSTGRES_IMAGE=%s\nAPP_IMAGE_ID=%s\n' \
             "$revision" "$image" "$tool_revision" "$pg_image" "$app_image_id" > "$backup/versions.txt"
-        ( cd -- "$backup"; sha256sum database.dump app-data.tar secrets.env versions.txt > SHA256SUMS )
+        if [[ $backup_keyring_format == 1 ]]; then
+            printf 'KEYRING_BACKUP_FORMAT=1\nAPP_CONFIG_DIGEST=%s\n' "$config_digest" >> "$backup/versions.txt"
+        fi
+        ( cd -- "$backup"; sha256sum "${backup_files[@]}" > SHA256SUMS )
         echo "Backup complete: $backup (contains secrets; encrypt before transfer)"
         ;;
     restore)

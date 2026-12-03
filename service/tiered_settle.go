@@ -47,6 +47,9 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		)
 		cc = float64(split5m)
 		cc1h = float64(split1h)
+	} else if usage.UsageSemantic == dto.BillingUsageSemanticBailianQwen4Max {
+		cc1h = float64(usage.PromptTokensDetails.CacheWrite1hTokens())
+		cc = float64(max(usage.PromptTokensDetails.CacheCreationTokensTotal()-int(cc1h), 0))
 	}
 
 	img := float64(usage.PromptTokensDetails.ImageTokens)
@@ -111,27 +114,43 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		if usedVars["cr"] {
 			p -= cr
 		}
-		// prompt_tokens counts every cache write once. A 12h write without
-		// its own price joins cc at twice its count; ccTokens keeps the real
-		// count that cc takes out of p, and an unpriced cc leaves p the extra.
-		cc12h = float64(usage.PromptTokensDetails.CacheWrite12hTokens())
-		cc -= cc12h
-		ccTokens := cc
-		if usedVars["cc12h"] {
-			p -= cc12h
+		if usage.UsageSemantic == dto.BillingUsageSemanticBailianQwen4Max {
+			switch {
+			case usedVars["cc"] && usedVars["cc1h"]:
+				p -= cc + cc1h
+			case usedVars["cc"]:
+				p -= cc + cc1h
+				cc += cc1h * (20.0 / 12.5)
+				cc1h = 0
+			case usedVars["cc1h"]:
+				p -= cc1h
+				cc = 0
+			default:
+				cc, cc1h = 0, 0
+			}
 		} else {
-			ccTokens += cc12h
-			cc += cc12h * hosttypes.OpenAICacheCreation12hMultiplier
-			cc12h = 0
-		}
-		if usedVars["cc"] {
-			p -= ccTokens
-		} else {
-			p += cc - ccTokens
-			cc = 0
-		}
-		if usedVars["cc1h"] {
-			p -= cc1h
+			// prompt_tokens counts every cache write once. A 12h write without
+			// its own price joins cc at twice its count; ccTokens keeps the real
+			// count that cc takes out of p, and an unpriced cc leaves p the extra.
+			cc12h = float64(usage.PromptTokensDetails.CacheWrite12hTokens())
+			cc -= cc12h
+			ccTokens := cc
+			if usedVars["cc12h"] {
+				p -= cc12h
+			} else {
+				ccTokens += cc12h
+				cc += cc12h * hosttypes.OpenAICacheCreation12hMultiplier
+				cc12h = 0
+			}
+			if usedVars["cc"] {
+				p -= ccTokens
+			} else {
+				p += cc - ccTokens
+				cc = 0
+			}
+			if usedVars["cc1h"] {
+				p -= cc1h
+			}
 		}
 		if usedVars["img"] {
 			p -= img

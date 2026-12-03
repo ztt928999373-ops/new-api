@@ -3,8 +3,11 @@ package service
 
 import (
 	"context"
+	"net/url"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
@@ -18,6 +21,53 @@ import (
 
 // Credential wiring is explicit; startup does not migrate data or create KEKs.
 var channelCredentialResolver atomic.Pointer[credentials.Resolver]
+
+var bailianWorkspaceHost = regexp.MustCompile(`^ws-[a-z0-9]{16}\.cn-beijing\.maas\.aliyuncs\.com$`)
+var bailianModelName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+
+var defaultBailianModels = map[string]struct{}{
+	"qwen3.7-flash-2026-07-15": {},
+	"qwen4-max":                {},
+}
+
+func BailianModelAllowed(name string) bool {
+	if !bailianModelName.MatchString(name) {
+		return false
+	}
+	configured := os.Getenv("BAILIAN_ALLOWED_MODELS")
+	if configured == "" {
+		_, ok := defaultBailianModels[name]
+		return ok
+	}
+	for modelName := range strings.SplitSeq(configured, ",") {
+		if modelName == name {
+			return true
+		}
+	}
+	return false
+}
+
+func ValidateBailianBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" {
+		return false
+	}
+	if u.Host == "dashscope.aliyuncs.com" && u.Path == "" {
+		return true
+	}
+	return bailianWorkspaceHost.MatchString(u.Host) && u.Path == "/compatible-mode/v1"
+}
+
+func ConfiguredBailianBaseURL() string {
+	baseURL := os.Getenv("BAILIAN_BASE_URL")
+	if baseURL == "" {
+		baseURL = "https://dashscope.aliyuncs.com"
+	}
+	if !ValidateBailianBaseURL(baseURL) {
+		return ""
+	}
+	return baseURL
+}
 
 // Configuration is opt-in; this never creates KEKs or migrates legacy secrets.
 func InitSupplierCredentialStorage(db *gorm.DB) error {
@@ -82,9 +132,10 @@ func acquireChannelForRequest(ctx context.Context, ch *model.Channel, userID int
 			}
 		}
 	}
-	// Bailian is a fixed Beijing pilot, never a configurable OpenAI redirect.
+	// Managed Bailian credentials are limited to approved models and official
+	// Beijing endpoints; no user-controlled redirect target is accepted.
 	if ch.Type == constant.ChannelTypeAli {
-		if ch.BaseURL == nil || *ch.BaseURL != "https://dashscope.aliyuncs.com" || ch.Models != "qwen3.7-flash-2026-07-15" || (ch.ModelMapping != nil && *ch.ModelMapping != "") || ch.ChannelInfo.IsMultiKey || common.TLSInsecureSkipVerify || common.DebugEnabled {
+		if ch.BaseURL == nil || !ValidateBailianBaseURL(*ch.BaseURL) || !BailianModelAllowed(ch.Models) || (ch.ModelMapping != nil && *ch.ModelMapping != "") || ch.ChannelInfo.IsMultiKey || common.TLSInsecureSkipVerify || common.DebugEnabled {
 			return nil, nil, credentialcrypto.ErrUnavailable
 		}
 		store := ConfiguredCredentialStore()
@@ -128,6 +179,7 @@ func BindChannelCredentialRequest(c *gin.Context, ch *model.Channel, userID int)
 	if lease != nil {
 		if ch.Type == constant.ChannelTypeAli {
 			c.Set("bailian_pilot_no_retry", true)
+			c.Set("bailian_managed_channel", true)
 		}
 		c.Set(channelRequestLeaseKey, channelRequestLease{lease: lease, parent: parent, reference: ch.CredentialRef})
 		c.Request = c.Request.WithContext(lease.Context())

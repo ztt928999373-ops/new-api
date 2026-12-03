@@ -66,9 +66,9 @@ case "$1 $2" in
     if [[ $args == *' config --format json '* ]]; then
       [[ ${MOCK_COMPOSE_CONFIG_FAIL:-0} != 1 ]] || { echo 'mock compose config stop' >&2; exit 95; }
       if [[ $args == *compose.smoke.yml* ]]; then
-        jq -n '{services:{app:{environment:{REDIS_CONN_STRING:"",BATCH_UPDATE_ENABLED:"false",SESSION_COOKIE_SECURE:"false"},networks:{database:{}},ports:[]},db:{networks:{database:{}},ports:[]},mock:{networks:{database:{}}}},networks:{database:{internal:true,driver_opts:{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}}}}'
+        jq -n --arg keyring "$PRIVATE_KEYRING_FILE" '{services:{app:{environment:{SUPPLIER_CREDENTIAL_KEYRING_PATH:"/run/credentials/supplier.ring",SUPPLIER_CREDENTIAL_ENVIRONMENT:"production",BAILIAN_BASE_URL:"https://dashscope.aliyuncs.com",REDIS_CONN_STRING:"",BAILIAN_ALLOWED_MODELS:"qwen3.7-flash-2026-07-15,qwen4-max",BATCH_UPDATE_ENABLED:"false",SESSION_COOKIE_SECURE:"false"},volumes:[{type:"bind",source:$keyring,target:"/run/credentials/supplier.ring",read_only:true}],networks:{database:{}},ports:[]},db:{networks:{database:{}},ports:[]},mock:{networks:{database:{}}}},networks:{database:{internal:true,driver_opts:{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}}}}'
       else
-        jq -n '{services:{app:{environment:{REDIS_CONN_STRING:"",BATCH_UPDATE_ENABLED:"false",SESSION_COOKIE_SECURE:"false"},networks:{database:{},edge:{}},ports:[{host_ip:"127.0.0.1",target:3000}]},db:{networks:{database:{}},ports:[]}},networks:{database:{internal:true,driver_opts:{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}}}}'
+        jq -n --arg keyring "$PRIVATE_KEYRING_FILE" '{services:{app:{environment:{SUPPLIER_CREDENTIAL_KEYRING_PATH:"/run/credentials/supplier.ring",SUPPLIER_CREDENTIAL_ENVIRONMENT:"production",BAILIAN_BASE_URL:"https://dashscope.aliyuncs.com",REDIS_CONN_STRING:"",BAILIAN_ALLOWED_MODELS:"qwen3.7-flash-2026-07-15,qwen4-max",BATCH_UPDATE_ENABLED:"false",SESSION_COOKIE_SECURE:"false"},volumes:[{type:"bind",source:$keyring,target:"/run/credentials/supplier.ring",read_only:true}],networks:{database:{},edge:{}},ports:[{host_ip:"127.0.0.1",target:3000}]},db:{networks:{database:{}},ports:[]}},networks:{database:{internal:true,driver_opts:{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}}}}'
       fi
     elif [[ ${MOCK_COMPOSE_UP_FAIL:-0} == 1 && $args == *' --wait-timeout 120 db '* ]]; then
       echo 'mock compose up stop after identity gate' >&2
@@ -81,9 +81,19 @@ case "$1 $2" in
       printf 'container-identity-test\n'
     elif [[ $args == *server_version_num* ]]; then
       printf '170012\n'
+    elif [[ $args == *information_schema.columns* ]]; then
+      printf '%s\n' "${MOCK_CREDENTIAL_REF_COLUMN:-0}"
+    elif [[ $args == *'count(*) FROM channels WHERE credential_ref'* ]]; then
+      printf '%s\n' "${MOCK_MANAGED_CREDENTIAL_COUNT:-0}"
+    elif [[ $args == *' pg_restore --list '* ]]; then
+      :
     elif [[ $args == *' pg_dump '* && ${MOCK_BACKUP_FAIL:-0} == 1 ]]; then
       echo 'mock backup stop after image identity gate' >&2
       exit 96
+    elif [[ $args == *' pg_dump '* ]]; then
+      printf 'synthetic postgres dump'
+    elif [[ $args == *' run --no-deps --rm -T --entrypoint tar app '* ]]; then
+      tar -cf - --files-from /dev/null
     elif [[ $args == *' restart app '* || $args == *' down --volumes '* ]]; then
       :
     else
@@ -92,6 +102,45 @@ case "$1 $2" in
     fi
     ;;
   run\ *)
+    args=" $* "
+    if [[ $args == *' ops keyring-init --state /keys '* ]]; then
+      ring_dir=
+      for arg in "$@"; do
+        if [[ $arg == type=bind,src=*,dst=/keys ]]; then ring_dir=${arg#type=bind,src=}; ring_dir=${ring_dir%,dst=/keys}; fi
+      done
+      [[ -n $ring_dir && -d $ring_dir ]] || { echo 'missing mock keyring directory' >&2; exit 99; }
+      printf '{"format":1,"active":"synthetic","keys":{"synthetic":{"Key":"mock","Counter":0}}}' > "$ring_dir/supplier.ring"
+      chmod 600 "$ring_dir/supplier.ring"
+      exit 0
+    fi
+    if [[ $args == *' ops keyring-restore '* ]]; then
+      ring_dir=
+      for arg in "$@"; do
+        if [[ $arg == type=bind,src=*,dst=/keys ]]; then ring_dir=${arg#type=bind,src=}; ring_dir=${ring_dir%,dst=/keys}; fi
+      done
+      [[ -n $ring_dir && -d $ring_dir ]] || { echo 'missing restore keyring directory' >&2; exit 99; }
+      printf '{"format":1,"active":"synthetic","keys":{"synthetic":{"Key":"mock","Counter":0}}}' > "$ring_dir/supplier.ring"
+      chmod 600 "$ring_dir/supplier.ring"
+      exit 0
+    fi
+    if [[ $args == *' ops keyring-backup '* ]]; then
+      backup_file=
+      for arg in "$@"; do
+        if [[ $arg == type=bind,src=*,dst=/backup ]]; then backup_dir=${arg#type=bind,src=}; backup_dir=${backup_dir%,dst=/backup}; fi
+      done
+      [[ -n ${backup_dir:-} && -d $backup_dir ]] || { echo 'missing keyring backup directory' >&2; exit 99; }
+      printf 'SJKR-mock-encrypted' > "$backup_dir/supplier.ring.enc"
+      chmod 600 "$backup_dir/supplier.ring.enc"
+      exit 0
+    fi
+    if [[ $args == *' -C /data -cf - . '* ]]; then
+      tar -cf - --files-from /dev/null
+      exit 0
+    fi
+    if [[ $args == *' -C /data --no-same-owner --no-same-permissions -xf - '* ]]; then
+      cat >/dev/null
+      exit 0
+    fi
     file=${!#}; file=${file##*/}
     hash=$(git -C "$MOCK_REPO_ROOT" cat-file blob "$MOCK_EXPECTED_REVISION:$file" | sha256sum)
     if [[ ${MOCK_BAD_LICENSE:-} == "$file" ]]; then hash="${hash/????????????????????????????????????????????????????????????????/$(printf '%064d' 0)}"; fi
@@ -104,6 +153,7 @@ MOCK
 chmod +x "$mock"
 
 export PATH="$tmp:$PATH" MOCK_DOCKER_LOG="$log" MOCK_REPO_ROOT="$repo"
+export MOCK_KEYRING_SOURCE="$tmp/smoke-state/keyring/supplier.ring"
 export MOCK_EXPECTED_REVISION="$source_sha" MOCK_EXPECTED_CONFIG="$config"
 export MOCK_EXPECTED_IMAGE="$image" MOCK_EXPECTED_SOURCE="$source"
 export MOCK_MANIFEST_FILE="$manifest_file" MOCK_MANIFEST_CONFIG="$config" MOCK_DESCRIPTOR_DIGEST=none
@@ -141,13 +191,36 @@ fi
 echo 'SMOKE_IMAGE_IDENTITY=PASS (containerd identity verified before isolated stop)'
 
 write_state() {
-  local path=$1 project=$2
+  local path=$1 project=$2 keyring_mode=${3:-managed}
   mkdir -m 700 -- "$path"
+  if [[ $keyring_mode == managed ]]; then
+    mkdir -m 700 -- "$path/keyring"
+    printf '{"format":1,"active":"synthetic","keys":{"synthetic":{"Key":"mock","Counter":0}}}' > "$path/keyring/supplier.ring"
+    chmod 600 "$path/keyring/supplier.ring"
+  fi
   printf 'PRIVATE_PROJECT=%s\nPRIVATE_POSTGRES_IMAGE=%s\nPRIVATE_PORT=3000\n' \
     "$project" 'docker.io/library/postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7' > "$path/.env"
+  printf 'PRIVATE_BAILIAN_BASE_URL=https://dashscope.aliyuncs.com\n' >> "$path/.env"
   printf 'PRIVATE_DB_ADMIN_PASSWORD=%064d\nPRIVATE_DB_PASSWORD=%064d\nPRIVATE_SESSION_SECRET=%064d\nPRIVATE_CRYPTO_SECRET=%064d\n' 1 2 3 4 >> "$path/.env"
   chmod 600 "$path/.env"
 }
+
+invalid_endpoint_state="$tmp/invalid-endpoint-state"
+write_state "$invalid_endpoint_state" suanjie-private-0101010101010101
+sed -i 's#PRIVATE_BAILIAN_BASE_URL=.*#PRIVATE_BAILIAN_BASE_URL=https://not-official.invalid/v1#' "$invalid_endpoint_state/.env"
+if bash "$here/manage.sh" status "$invalid_endpoint_state" >"$tmp/invalid-endpoint.out" 2>&1; then
+  echo 'BAILIAN_INSTANCE_ENDPOINT=FAIL (unapproved host accepted)' >&2
+  exit 1
+fi
+grep -Fq 'Invalid managed Bailian instance endpoint.' "$tmp/invalid-endpoint.out"
+echo 'BAILIAN_INSTANCE_ENDPOINT=PASS (unapproved host rejected)'
+rm -rf -- "$invalid_endpoint_state"
+
+backup_key_dir="$tmp/backup-key"
+mkdir -m 700 -- "$backup_key_dir"
+printf '0123456789abcdef0123456789abcdef' > "$backup_key_dir/key"
+chmod 600 "$backup_key_dir/key"
+export PRIVATE_KEYRING_BACKUP_KEY="$backup_key_dir/key"
 
 legacy_state="$tmp/legacy-state"
 write_state "$legacy_state" suanjie-private-1111111111111111
@@ -183,6 +256,41 @@ grep -Fq 'mock backup stop after image identity gate' "$tmp/backup.out"
 echo 'BACKUP_RUNTIME_IDENTITY=PASS (containerd identity accepted before isolated stop)'
 rm -rf -- "$backup_state"
 
+legacy_backup_state="$tmp/legacy-backup-state"
+write_state "$legacy_backup_state" suanjie-private-3131313131313131 no-keyring
+if ! env -u PRIVATE_KEYRING_BACKUP_KEY MOCK_RUNTIME_ID="$config" MOCK_DESCRIPTOR_DIGEST=none MOCK_CONTAINER_IMAGE="$config" \
+  bash "$here/manage.sh" backup "$legacy_backup_state" >"$tmp/legacy-backup.out" 2>&1; then
+  cat "$tmp/legacy-backup.out" >&2
+  echo 'LEGACY_NO_KEYRING_BACKUP=FAIL' >&2
+  exit 1
+fi
+legacy_backup=$(find "$legacy_backup_state" -mindepth 1 -maxdepth 1 -type d -name 'backup-*' -print -quit)
+[[ -n $legacy_backup && $(wc -l < "$legacy_backup/versions.txt") == 5 && ! -e $legacy_backup/supplier.ring.enc ]]
+grep -Fq 'Backup complete:' "$tmp/legacy-backup.out"
+echo 'LEGACY_NO_KEYRING_BACKUP=PASS (legacy five-entry format, no keyring secret required)'
+missing_ring_state="$tmp/missing-ring-state"
+write_state "$missing_ring_state" suanjie-private-3232323232323232 no-keyring
+if env MOCK_RUNTIME_ID="$config" MOCK_DESCRIPTOR_DIGEST=none MOCK_CONTAINER_IMAGE="$config" MOCK_CREDENTIAL_REF_COLUMN=1 MOCK_MANAGED_CREDENTIAL_COUNT=1 \
+  bash "$here/manage.sh" backup "$missing_ring_state" >"$tmp/missing-ring-backup.out" 2>&1; then
+  echo 'MISSING_MANAGED_KEYRING=FAIL (backup accepted referenced credentials without the ring)' >&2
+  exit 1
+fi
+grep -Fq 'Supplier keyring is missing while managed credentials are referenced' "$tmp/missing-ring-backup.out"
+[[ -z $(find "$missing_ring_state" -mindepth 1 -maxdepth 1 -type d -name 'backup-*' -print -quit) ]]
+echo 'MISSING_MANAGED_KEYRING=PASS (incomplete backup rejected before creating artifacts)'
+rm -rf -- "$missing_ring_state"
+legacy_restore_state="$tmp/legacy-restore-state"
+if ! env MOCK_RUNTIME_ID="$config" MOCK_DESCRIPTOR_DIGEST=none MOCK_CONTAINER_IMAGE="$config" \
+  bash "$here/manage.sh" restore "$legacy_restore_state" "$legacy_backup" >"$tmp/legacy-restore.out" 2>&1; then
+  cat "$tmp/legacy-restore.out" >&2
+  echo 'LEGACY_PRE_UPGRADE_RESTORE=FAIL' >&2
+  exit 1
+fi
+[[ -f $legacy_restore_state/keyring/supplier.ring ]]
+grep -Fq 'Restore loaded into new volumes; app was not started.' "$tmp/legacy-restore.out"
+echo 'LEGACY_PRE_UPGRADE_RESTORE=PASS (empty keyring initialized, app remains stopped)'
+rm -rf -- "$legacy_backup_state" "$legacy_restore_state"
+
 restore_backup="$tmp/restore-backup"
 mkdir -m 700 -- "$restore_backup"
 write_state "$restore_backup/secret-state" suanjie-private-4444444444444444
@@ -190,11 +298,13 @@ cp "$restore_backup/secret-state/.env" "$restore_backup/secrets.env"
 rm -rf -- "$restore_backup/secret-state"
 : > "$restore_backup/database.dump"
 : > "$restore_backup/app-data.tar"
+printf 'SJKR-mock-encrypted' > "$restore_backup/supplier.ring.enc"
 printf 'SOURCE_REVISION=%s\nAPP_IMAGE_REF=%s\nDEPLOY_TOOL_REVISION=%s\nPOSTGRES_IMAGE=%s\nAPP_IMAGE_ID=%s\n' \
   "$source_sha" "$image" "$(git -C "$repo" rev-parse HEAD)" \
   'docker.io/library/postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7' "$config" > "$restore_backup/versions.txt"
-(cd "$restore_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt > SHA256SUMS)
-chmod 600 "$restore_backup"/{database.dump,app-data.tar,secrets.env,versions.txt,SHA256SUMS}
+printf 'KEYRING_BACKUP_FORMAT=1\nAPP_CONFIG_DIGEST=%s\n' "$config" >> "$restore_backup/versions.txt"
+(cd "$restore_backup" && sha256sum database.dump app-data.tar secrets.env supplier.ring.enc versions.txt > SHA256SUMS)
+chmod 600 "$restore_backup"/{database.dump,app-data.tar,secrets.env,supplier.ring.enc,versions.txt,SHA256SUMS}
 
 restore_state="$tmp/restored-state"
 if env MOCK_RUNTIME_ID="$manifest" MOCK_DESCRIPTOR_DIGEST="$manifest" MOCK_COMPOSE_CONFIG_FAIL=1 \
@@ -211,7 +321,7 @@ echo 'RESTORE_CROSS_BACKEND_BACKUP_ID=PASS (legacy config ID accepted on contain
 rm -rf -- "$restore_state"
 
 sed -i "s/^APP_IMAGE_ID=.*/APP_IMAGE_ID=sha256:$(printf '%064d' 9)/" "$restore_backup/versions.txt"
-(cd "$restore_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt > SHA256SUMS)
+(cd "$restore_backup" && sha256sum database.dump app-data.tar secrets.env supplier.ring.enc versions.txt > SHA256SUMS)
 restore_bad_state="$tmp/restored-bad-state"
 if bash "$here/manage.sh" restore "$restore_bad_state" "$restore_backup" >"$tmp/restore-bad.out" 2>&1; then
   echo 'RESTORE_WRONG_RUNTIME_ID=FAIL' >&2

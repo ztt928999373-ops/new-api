@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   recovery:
-    if: github.event.pull_request.draft == true && (github.event.pull_request.head.ref == 'feature/v1-install-recovery' || github.event.pull_request.head.ref == 'fix/v1-batchd-backend-acceptance' || github.event.pull_request.head.ref == 'feat/v1-batche-bailian-safe') && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.draft == true && (github.event.pull_request.head.ref == 'feature/v1-install-recovery' || github.event.pull_request.head.ref == 'fix/v1-batchd-backend-acceptance' || github.event.pull_request.head.ref == 'feat/v1-batche-bailian-safe' || github.event.pull_request.head.ref == 'codex/deploy-06b-bailian') && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:

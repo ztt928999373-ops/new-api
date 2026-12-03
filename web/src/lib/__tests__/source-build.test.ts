@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, beforeEach, expect, test } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { readSourceRevision } from '../../../scripts/source-revision'
 
@@ -64,4 +64,12 @@ test('a source archive without VCS and nested directories remain UNKNOWN', () =>
   expect(readSourceRevision(join(root, 'nested'))).toBe('UNKNOWN')
   rmSync(join(root, '.git'), { recursive: true, force: true })
   expect(readSourceRevision(root)).toBe('UNKNOWN')
+})
+test('a source archive accepts only a valid injected release revision', () => {
+  rmSync(join(root, '.git'), { recursive: true, force: true })
+  vi.stubEnv('SOURCE_REVISION', 'b'.repeat(40))
+  expect(readSourceRevision(root)).toBe('b'.repeat(40))
+  vi.stubEnv('SOURCE_REVISION', 'invalid')
+  expect(readSourceRevision(root)).toBe('UNKNOWN')
+  vi.unstubAllEnvs()
 })

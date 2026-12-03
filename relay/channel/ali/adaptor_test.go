@@ -155,6 +155,35 @@ func TestConvertImageRequestRejectsUnclaimedModelWithoutRetry(t *testing.T) {
 // the agent billing key; other models are converted to compatible-mode Chat,
 // where hosted web search becomes enable_search / search_options and a forced
 // search is billed as one turbo call.
+func TestManagedQwen4MaxDisablesThinking(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("bailian_managed_channel", true)
+	request := &dto.GeneralOpenAIRequest{Model: "qwen4-max", EnableThinking: json.RawMessage(`true`)}
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen4-max"}}
+
+	convertedValue, err := (&Adaptor{}).ConvertOpenAIRequest(c, info, request)
+	require.NoError(t, err)
+	converted, ok := convertedValue.(*dto.GeneralOpenAIRequest)
+	require.True(t, ok)
+	assert.Equal(t, `false`, string(converted.EnableThinking))
+}
+
+func TestManagedQwen4MaxMarksUsageForProviderCachePricing(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	usage := &dto.Usage{PromptTokens: 100, UsageSemantic: dto.BillingUsageSemanticOpenAI}
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen4-max"}}
+	ctx.Set("bailian_managed_channel", true)
+
+	marked, ok := managedQwen4Usage(ctx, info, usage).(*dto.Usage)
+	require.True(t, ok)
+	assert.Equal(t, dto.BillingUsageSemanticBailianQwen4Max, marked.UsageSemantic)
+
+	ctx.Set("bailian_managed_channel", false)
+	ordinary, ok := managedQwen4Usage(ctx, info, &dto.Usage{UsageSemantic: dto.BillingUsageSemanticOpenAI}).(*dto.Usage)
+	require.True(t, ok)
+	assert.Equal(t, dto.BillingUsageSemanticOpenAI, ordinary.UsageSemantic, "unmanaged Ali traffic keeps existing usage semantics")
+}
+
 func TestConvertClaudeRequestWebSearch(t *testing.T) {
 	t.Setenv(aliAnthropicMessagesModelsEnv, defaultAliAnthropicMessagesModels)
 	const (
@@ -336,6 +365,27 @@ func TestAliResponsesWebSearchUsage(t *testing.T) {
 			counts[name] = tool.CallCount
 		}
 		assert.Equal(t, map[string]int{aliSearchAgentKey: 2, dto.BuildInToolWebSearch: 0, dto.BuildInToolWebSearchPreview: 0}, counts, raw)
+	}
+}
+
+func TestBailianWorkspaceBaseURLDoesNotDuplicateCompatibleModePath(t *testing.T) {
+	const base = "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+	for _, tc := range []struct {
+		name string
+		mode int
+		want string
+	}{
+		{"chat", 0, base + "/chat/completions"},
+		{"completions", constant.RelayModeCompletions, base + "/completions"},
+		{"responses", constant.RelayModeResponses, base + "/responses"},
+		{"embeddings", constant.RelayModeEmbeddings, base + "/embeddings"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{RelayMode: tc.mode, ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: base}}
+			got, err := (&Adaptor{}).GetRequestURL(info)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
 	}
 }
 
