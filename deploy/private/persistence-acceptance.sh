@@ -355,4 +355,3 @@ docker_local run --rm --network "$(state_project "$legacy_restored")_edge" --use
   -v "$here/smoke.mjs:/fixture/smoke.mjs:ro" -v "$root/root-credentials.json:/credentials/root.json:ro" \
   "$bun_image" bun /fixture/smoke.mjs verify-r3-legacy-restored /credentials/root.json >/dev/null || fail 'LEGACY_APP_DATA_UPGRADE=FAIL.'
 record 'LEGACY_OLD_TOOL_BACKUP_TO_CANDIDATE_IMAGE_UPGRADE=PASS'
-
