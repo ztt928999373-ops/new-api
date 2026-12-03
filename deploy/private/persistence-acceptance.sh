@@ -319,6 +319,7 @@ docker_local run --rm --network none --read-only --cap-drop ALL --security-opt n
 record 'PERSISTENT_LOG_MAINTENANCE_30D_AND_200MIB=PASS (manual; not a continuous quota)'
 
 git -C "$repo" worktree add --quiet --detach "$legacy_worktree" "$legacy_tool_revision" || fail 'LEGACY_TOOL_WORKTREE=FAIL.'
+chmod 644 "$legacy_worktree/deploy/private/init-db.sql" || fail 'LEGACY_TOOL_ASSET_PERMISSIONS=FAIL.'
 legacy_manager="$legacy_worktree/deploy/private/manage.sh"
 bash "$legacy_manager" import
 bash "$legacy_manager" init "$legacy" "$pg_image" 39131
