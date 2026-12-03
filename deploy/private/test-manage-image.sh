@@ -303,7 +303,7 @@ printf 'SOURCE_REVISION=%s\nAPP_IMAGE_REF=%s\nDEPLOY_TOOL_REVISION=%s\nPOSTGRES_
   "$source_sha" "$image" "$(git -C "$repo" rev-parse HEAD)" \
   'docker.io/library/postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7' "$config" > "$restore_backup/versions.txt"
 printf 'KEYRING_BACKUP_FORMAT=1\nAPP_CONFIG_DIGEST=%s\n' "$config" >> "$restore_backup/versions.txt"
-(cd "$restore_backup" && sha256sum database.dump app-data.tar secrets.env supplier.ring.enc versions.txt > SHA256SUMS)
+(cd "$restore_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt supplier.ring.enc > SHA256SUMS)
 chmod 600 "$restore_backup"/{database.dump,app-data.tar,secrets.env,supplier.ring.enc,versions.txt,SHA256SUMS}
 
 restore_state="$tmp/restored-state"
@@ -321,7 +321,7 @@ echo 'RESTORE_CROSS_BACKEND_BACKUP_ID=PASS (legacy config ID accepted on contain
 rm -rf -- "$restore_state"
 
 sed -i "s/^APP_IMAGE_ID=.*/APP_IMAGE_ID=sha256:$(printf '%064d' 9)/" "$restore_backup/versions.txt"
-(cd "$restore_backup" && sha256sum database.dump app-data.tar secrets.env supplier.ring.enc versions.txt > SHA256SUMS)
+(cd "$restore_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt supplier.ring.enc > SHA256SUMS)
 restore_bad_state="$tmp/restored-bad-state"
 if bash "$here/manage.sh" restore "$restore_bad_state" "$restore_backup" >"$tmp/restore-bad.out" 2>&1; then
   echo 'RESTORE_WRONG_RUNTIME_ID=FAIL' >&2
