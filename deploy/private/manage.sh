@@ -202,7 +202,7 @@ validate_plan() {
             {name:"app_read_only", ok:(.services.app.read_only == true)},
             {name:"app_capabilities_dropped", ok:(.services.app.cap_drop == ["ALL"])},
             {name:"no_new_privileges", ok:(.services.app.security_opt | any(. == "no-new-privileges:true"))},
-            {name:"writable_private_keyring_mount", ok:(.services.app.volumes | any(.type == "bind" and .source == $keyring and .target == "/run/credentials" and .read_only == false))},
+            {name:"writable_private_keyring_mount", ok:(.services.app.volumes | any(.type == "bind" and .source == $keyring and .target == "/run/credentials" and ((.read_only // false) == false)))},
             {name:"redis_disabled", ok:(.services.app.environment.REDIS_CONN_STRING == "")},
             {name:"batch_updates_disabled", ok:(.services.app.environment.BATCH_UPDATE_ENABLED == "false")},
             {name:"secure_cookie_disabled_for_ssh_tunnel", ok:(.services.app.environment.SESSION_COOKIE_SECURE == "false")},
