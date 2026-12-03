@@ -49,6 +49,22 @@ jobs:
           grep -Fqx "readonly expected_revision=$EXPECTED_SOURCE_SHA" deploy/private/persistence-acceptance.sh
           [[ "$EXPECTED_CONFIG_DIGEST" == 'sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237' ]]
 
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+
+      - name: Build frontend version fixture
+        working-directory: web
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bun install --frozen-lockfile
+          runtime_version=$(tr -d '\r\n' < ../VERSION)
+          if [[ -z "$runtime_version" ]]; then runtime_version="commit-$EXPECTED_SOURCE_SHA"; fi
+          SOURCE_REVISION="$EXPECTED_SOURCE_SHA" VITE_REACT_APP_VERSION="$runtime_version" bun run build
+          grep -R -Fq "$runtime_version" dist
+
       - name: Verify Docker and jq are available on hosted runner
         id: runner
         shell: bash
@@ -58,6 +74,20 @@ jobs:
           docker version
           docker compose version
           jq --version
+
+      - name: Build isolated credential test helper and create ephemeral backup key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker build --pull --platform linux/amd64 \
+            -f deploy/private/r3-credential-test.Dockerfile \
+            -t "suanjie-r3-credential-test:$EXPECTED_SOURCE_SHA" .
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+          mkdir -m 700 -p "$RUNNER_TEMP/deploy-02c" "$RUNNER_TEMP/deploy-01c"
+          sudo install -d -m 700 "$RUNNER_TEMP/deploy-02c/key-material"
+          sudo openssl rand -out "$RUNNER_TEMP/deploy-02c/key-material/keyring-backup.key" 32
+          sudo chmod 600 "$RUNNER_TEMP/deploy-02c/key-material/keyring-backup.key"
 
       - name: Verify image and run synthetic PostgreSQL lifecycle acceptance
         id: acceptance
@@ -101,15 +131,39 @@ jobs:
             if (( rc == 0 )); then record "$key" PASS; else record "$key" FAIL; status=1; fi
           }
 
-          run_stage IMAGE_IMPORT bash deploy/private/manage.sh import
+          run_stage IMAGE_IMPORT sudo env \
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" \
+            bash deploy/private/manage.sh import
           if (( status == 0 )); then
-            run_stage SMOKE_ACCEPTANCE bash deploy/private/manage.sh smoke "$smoke_state" "$POSTGRES_IMAGE"
+            run_stage SMOKE_ACCEPTANCE sudo env \
+              GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" \
+              bash deploy/private/manage.sh smoke "$smoke_state" "$POSTGRES_IMAGE"
           fi
           if (( status == 0 )); then
-            run_stage PERSISTENCE_LIFECYCLE bash deploy/private/persistence-acceptance.sh "$POSTGRES_IMAGE" "$lifecycle_root"
+            run_stage PERSISTENCE_LIFECYCLE sudo env \
+              RUNNER_TEMP="$RUNNER_TEMP" \
+              DEPLOY_R3_CREDENTIAL_TEST_IMAGE="suanjie-r3-credential-test:$EXPECTED_SOURCE_SHA" \
+              DEPLOY_R3_FRONTEND_DIST_DIR="$GITHUB_WORKSPACE/web/dist" \
+              PRIVATE_KEYRING_BACKUP_KEY="$RUNNER_TEMP/deploy-02c/key-material/keyring-backup.key" \
+              GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" \
+              bash deploy/private/persistence-acceptance.sh "$POSTGRES_IMAGE" "$lifecycle_root"
+          fi
+
+          asset_cleanup_status=0
+          test_image="suanjie-r3-credential-test:$EXPECTED_SOURCE_SHA"
+          if image_id=$(docker --host unix:///var/run/docker.sock image ls -q "$test_image"); then
+            if [[ -n $image_id ]]; then docker --host unix:///var/run/docker.sock image rm "$test_image" >/dev/null || asset_cleanup_status=1; fi
+          else
+            asset_cleanup_status=1
+          fi
+          sudo rm -f -- "$evidence/key-material/keyring-backup.key" || asset_cleanup_status=1
+          sudo rmdir -- "$evidence/key-material" 2>/dev/null || asset_cleanup_status=1
+          if sudo test -e "$evidence/key-material/keyring-backup.key" || sudo test -e "$evidence/key-material"; then
+            asset_cleanup_status=1
           fi
 
           inventory_status=0
+          (( asset_cleanup_status == 0 )) || inventory_status=1
           if [[ -d $smoke_state && ! -L $smoke_state && -f $smoke_state/.env && ! -L $smoke_state/.env ]]; then
             smoke_project=$(sed -n 's/^PRIVATE_PROJECT=//p' "$smoke_state/.env")
             if [[ $smoke_project =~ ^suanjie-smoke-[0-9a-f]{16}$ ]]; then
@@ -136,7 +190,8 @@ jobs:
           done <<< "$resource_report"
           (( resource_rc == 0 )) || inventory_status=1
           if [[ ! -e $smoke_state && ! -L $smoke_state && ! -e $lifecycle_root && ! -L $lifecycle_root &&
-                ! -e $evidence/stage.out && ! -e $evidence/cleanup.out ]]; then
+                ! -e $evidence/stage.out && ! -e $evidence/cleanup.out &&
+                ! -e $evidence/key-material && ! -e $evidence/key-material/keyring-backup.key ]]; then
             record TEMPORARY_FILES PASS
           else
             record TEMPORARY_FILES FAIL
