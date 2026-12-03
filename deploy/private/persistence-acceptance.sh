@@ -182,7 +182,7 @@ docker_local run --rm --network "${original_project}_database" --read-only --cap
   -e "DEPLOY_R3_DATABASE_URL=postgresql://suanjie:$db_password@db:5432/suanjie?sslmode=disable" \
   -e DEPLOY_R3_KEYRING_DIR=/keys "$credential_test_image" -test.run '^TestR3PostgresContainerManagedCredentialDecryptAndRotate$' -test.v || fail 'POSTGRES_CREDENTIAL_DECRYPT_OR_ROTATION=FAIL.'
 record 'POSTGRES_CREDENTIAL_DECRYPT_AND_ACTIVE_KEK_ROTATION=PASS'
-counter_before_restart=$(jq '[.keys[].Counter] | add' "$original/keyring/supplier.ring")
+counter_before_restart=$(jq '[(.Keys // .keys // {})[]?.Counter] | add // 0' "$original/keyring/supplier.ring")
 (( counter_before_restart > 0 )) || fail 'NONCE_COUNTER_PERSISTENCE=FAIL (no counter reservation occurred).'
 
 marker=$(openssl rand -hex 16)
@@ -204,7 +204,7 @@ for attempt in {1..60}; do
   (( attempt < 60 )) || fail 'Recreated app did not become healthy.'
   sleep 2
 done
-counter_after_restart=$(jq '[.keys[].Counter] | add' "$original/keyring/supplier.ring")
+counter_after_restart=$(jq '[(.Keys // .keys // {})[]?.Counter] | add // 0' "$original/keyring/supplier.ring")
 [[ $counter_after_restart == "$counter_before_restart" ]] || fail 'NONCE_COUNTER_RESTART_PERSISTENCE=FAIL.'
 record 'KEYRING_WRITABLE_MOUNT_NONCE_PERSISTENCE_AFTER_RESTART=PASS'
 docker_local run --rm --network "${original_project}_database" --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -355,3 +355,4 @@ docker_local run --rm --network "$(state_project "$legacy_restored")_edge" --use
   -v "$here/smoke.mjs:/fixture/smoke.mjs:ro" -v "$root/root-credentials.json:/credentials/root.json:ro" \
   "$bun_image" bun /fixture/smoke.mjs verify-r3-legacy-restored /credentials/root.json >/dev/null || fail 'LEGACY_APP_DATA_UPGRADE=FAIL.'
 record 'LEGACY_OLD_TOOL_BACKUP_TO_CANDIDATE_IMAGE_UPGRADE=PASS'
+
