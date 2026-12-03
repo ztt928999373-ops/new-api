@@ -73,7 +73,7 @@ case "$1 $2" in
     elif [[ ${MOCK_COMPOSE_UP_FAIL:-0} == 1 && $args == *' --wait-timeout 120 db '* ]]; then
       echo 'mock compose up stop after identity gate' >&2
       exit 95
-    elif [[ $args == *' pull db mock '* || $args == *' pull db '* || $args == *' pull db' || $args == *' up -d --no-build --pull never --wait --wait-timeout 120 db '* || $args == *' down --volumes '* ]]; then
+    elif [[ $args == *' pull db mock '* || $args == *' pull db '* || $args == *' pull db' || $args == *' up -d --no-build --pull never --wait --wait-timeout 120 db '* || $args == *' exec -T db sh -eu -c export PGPASSWORD="$SUANJIE_DB_PASSWORD"; exec pg_restore '* || $args == *' down --volumes '* ]]; then
       :
     elif [[ $args == *' ps --status running -q app '* ]]; then
       :
