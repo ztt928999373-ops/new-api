@@ -26,9 +26,10 @@ expected_args=$(printf '%s\n' \
 
 printf 'original status\n' > "$tmp/status.json"
 printf 'restored status\n' > "$tmp/restored-status.json"
+printf 'legacy status\n' > "$tmp/legacy-status.json"
 printf 'unrelated fixture\n' > "$tmp/keep.txt"
 cleanup_status_files "$tmp"
-[[ ! -e $tmp/status.json && ! -e $tmp/restored-status.json ]]
+[[ ! -e $tmp/status.json && ! -e $tmp/restored-status.json && ! -e $tmp/legacy-status.json ]]
 [[ $(<"$tmp/keep.txt") == 'unrelated fixture' ]]
 if cleanup_status_files "$tmp/missing"; then
   echo 'cleanup accepted a missing directory' >&2

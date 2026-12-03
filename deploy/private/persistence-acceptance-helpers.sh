@@ -3,9 +3,10 @@
 cleanup_status_files() {
   local target_dir=$1
   [[ -d $target_dir && ! -L $target_dir ]] || return 1
-  rm -f -- "$target_dir/status.json" "$target_dir/restored-status.json" || return 1
+  rm -f -- "$target_dir/status.json" "$target_dir/restored-status.json" "$target_dir/legacy-status.json" || return 1
   [[ ! -e $target_dir/status.json && ! -L $target_dir/status.json &&
-     ! -e $target_dir/restored-status.json && ! -L $target_dir/restored-status.json ]]
+     ! -e $target_dir/restored-status.json && ! -L $target_dir/restored-status.json &&
+     ! -e $target_dir/legacy-status.json && ! -L $target_dir/legacy-status.json ]]
 }
 
 lifecycle_project_resources_absent() {
