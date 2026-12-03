@@ -361,6 +361,10 @@ if [[ $action == smoke ]]; then
                 printf 'SMOKE_APP_LOG_REDACTED_BEGIN\n' >&2
                 docker_local logs --tail 30 "$failed_app" 2>&1 | sed -E 's/(password|secret|token|api[_-]?key|authorization|credential)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/Bearer[[:space:]]+[^[:space:]]+/Bearer <redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g'
                 printf 'SMOKE_APP_LOG_REDACTED_END\n' >&2
+                printf 'SMOKE_KEYRING_MOUNT_METADATA_BEGIN\n' >&2
+                docker_local inspect --format '{{json .Mounts}}' "$failed_app" | sed -E 's#("Source":")[^"]+#\1<path>#g' >&2 || cleanup_rc=1
+                stat -c 'keyring_directory mode=%a uid=%u gid=%g; file mode=%a uid=%u gid=%g size=%s' "$PRIVATE_KEYRING_DIR" "$PRIVATE_KEYRING_DIR/supplier.ring" >&2 || cleanup_rc=1
+                printf 'SMOKE_KEYRING_MOUNT_METADATA_END\n' >&2
             fi
         fi
         if ! compose down --volumes; then
