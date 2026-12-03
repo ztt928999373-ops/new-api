@@ -91,18 +91,18 @@ jobs:
           set -Eeuo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends age
-          install -d -m 700 "$EVIDENCE/key-material" "$RUNNER_TEMP/deploy-01c"
-          openssl rand -out "$EVIDENCE/key-material/keyring-backup.key" 32
-          chmod 600 "$EVIDENCE/key-material/keyring-backup.key"
+          sudo install -d -m 700 "$EVIDENCE/key-material" "$RUNNER_TEMP/deploy-01c"
+          sudo openssl rand -out "$EVIDENCE/key-material/keyring-backup.key" 32
+          sudo chmod 600 "$EVIDENCE/key-material/keyring-backup.key"
 
       - name: Import and execute actual Compose and PostgreSQL lifecycle
         shell: bash
         run: |
           set -Eeuo pipefail
           report="$EVIDENCE/report.txt"
-          if PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/manage.sh import > "$EVIDENCE/import.log" 2>&1; then sed -i 's/^IMAGE_IMPORT=NOT_RUN$/IMAGE_IMPORT=PASS/' "$report"; else sed -i 's/^IMAGE_IMPORT=NOT_RUN$/IMAGE_IMPORT=FAIL/' "$report"; tail -n 20 "$EVIDENCE/import.log" | sed -E 's/(password|secret|token|key)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g; s/suanjie-private-[0-9a-f]{16}/suanjie-private-<id>/g'; exit 1; fi
-          if PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/manage.sh smoke "$EVIDENCE/smoke-state" "$POSTGRES_IMAGE" > "$EVIDENCE/smoke.log" 2>&1; then sed -i 's/^SMOKE_ACCEPTANCE=NOT_RUN$/SMOKE_ACCEPTANCE=PASS/' "$report"; else sed -i 's/^SMOKE_ACCEPTANCE=NOT_RUN$/SMOKE_ACCEPTANCE=FAIL/' "$report"; tail -n 30 "$EVIDENCE/smoke.log" | sed -E 's/(password|secret|token|key)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g; s/suanjie-private-[0-9a-f]{16}/suanjie-private-<id>/g'; exit 1; fi
-          if RUNNER_TEMP="$RUNNER_TEMP" DEPLOY_R3_CREDENTIAL_TEST_IMAGE="suanjie-r3-credential-test:$CANDIDATE_SHA" DEPLOY_R3_FRONTEND_DIST_DIR="$GITHUB_WORKSPACE/web/dist" PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/persistence-acceptance.sh "$POSTGRES_IMAGE" "$RUNNER_TEMP/deploy-01c/lifecycle" > "$EVIDENCE/lifecycle.log" 2>&1; then
+          if sudo env PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/manage.sh import > "$EVIDENCE/import.log" 2>&1; then sed -i 's/^IMAGE_IMPORT=NOT_RUN$/IMAGE_IMPORT=PASS/' "$report"; else sed -i 's/^IMAGE_IMPORT=NOT_RUN$/IMAGE_IMPORT=FAIL/' "$report"; tail -n 20 "$EVIDENCE/import.log" | sed -E 's/(password|secret|token|key)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g; s/suanjie-private-[0-9a-f]{16}/suanjie-private-<id>/g'; exit 1; fi
+          if sudo env PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" bash deploy/private/manage.sh smoke "$EVIDENCE/smoke-state" "$POSTGRES_IMAGE" > "$EVIDENCE/smoke.log" 2>&1; then sed -i 's/^SMOKE_ACCEPTANCE=NOT_RUN$/SMOKE_ACCEPTANCE=PASS/' "$report"; else sed -i 's/^SMOKE_ACCEPTANCE=NOT_RUN$/SMOKE_ACCEPTANCE=FAIL/' "$report"; tail -n 30 "$EVIDENCE/smoke.log" | sed -E 's/(password|secret|token|key)([=: ]+)[^[:space:]]+/\1\2<redacted>/Ig; s/sk-[A-Za-z0-9_-]{8,}/<redacted>/g; s/[[:xdigit:]]{32,}/<redacted>/g; s/suanjie-private-[0-9a-f]{16}/suanjie-private-<id>/g'; exit 1; fi
+          if sudo env RUNNER_TEMP="$RUNNER_TEMP" DEPLOY_R3_CREDENTIAL_TEST_IMAGE="suanjie-r3-credential-test:$CANDIDATE_SHA" DEPLOY_R3_FRONTEND_DIST_DIR="$GITHUB_WORKSPACE/web/dist" PRIVATE_KEYRING_BACKUP_KEY="$EVIDENCE/key-material/keyring-backup.key" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" bash deploy/private/persistence-acceptance.sh "$POSTGRES_IMAGE" "$RUNNER_TEMP/deploy-01c/lifecycle" > "$EVIDENCE/lifecycle.log" 2>&1; then
             grep -Fqx 'PERSISTENCE_ACCEPTANCE=PASS' "$EVIDENCE/lifecycle.log"
             grep -Fqx 'LIFECYCLE_RESOURCE_CLEANUP=PASS' "$EVIDENCE/lifecycle.log"
             grep -Fqx 'LEGACY_OLD_TOOL_BACKUP_TO_CANDIDATE_IMAGE_UPGRADE=PASS' "$EVIDENCE/lifecycle.log"
@@ -145,9 +145,9 @@ jobs:
           fi
           registry_image=$(docker image ls -q registry:2) || cleanup_rc=1
           if [[ -n "$registry_image" ]]; then docker image rm "$registry_image" >/dev/null || cleanup_rc=1; fi
-          rm -f "$EVIDENCE/key-material/keyring-backup.key" || cleanup_rc=1
-          if [[ -d "$EVIDENCE/key-material" ]]; then rmdir "$EVIDENCE/key-material" || cleanup_rc=1; fi
-          if [[ -d "$EVIDENCE/smoke-state" ]]; then rmdir "$EVIDENCE/smoke-state" || cleanup_rc=1; fi
+          sudo rm -f "$EVIDENCE/key-material/keyring-backup.key" || cleanup_rc=1
+          if [[ -d "$EVIDENCE/key-material" ]]; then sudo rmdir "$EVIDENCE/key-material" || cleanup_rc=1; fi
+          if [[ -d "$EVIDENCE/smoke-state" ]]; then sudo rmdir "$EVIDENCE/smoke-state" || cleanup_rc=1; fi
           rm -f "$EVIDENCE/import.log" "$EVIDENCE/smoke.log" "$EVIDENCE/lifecycle.log" || cleanup_rc=1
           [[ ! -e "$EVIDENCE/key-material/keyring-backup.key" && ! -e "$EVIDENCE/smoke-state" ]] || cleanup_rc=1
           if (( cleanup_rc == 0 )); then sed -i 's/^RESOURCE_CLEANUP=NOT_RUN$/RESOURCE_CLEANUP=PASS/' "$EVIDENCE/report.txt"; : > "$EVIDENCE/cleanup.pass"; else sed -i 's/^RESOURCE_CLEANUP=NOT_RUN$/RESOURCE_CLEANUP=FAIL/' "$EVIDENCE/report.txt"; exit 1; fi
