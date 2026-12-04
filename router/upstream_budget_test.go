@@ -97,10 +97,11 @@ func setupUpstreamBudgetDB(t *testing.T, kind string) *gorm.DB {
 func prepareUpstreamBudgetDatabase(t *testing.T, db *gorm.DB) model.Channel {
 	t.Helper()
 	require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
+	suffix := strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())
 	legacyChannel := model.Channel{
 		Type:          constant.ChannelTypeOpenAI,
 		CredentialRef: "synthetic-legacy-openai-reference",
-		Name:          "synthetic-legacy-openai-budget",
+		Name:          "synthetic-legacy-openai-budget-" + suffix,
 		Status:        common.ChannelStatusEnabled,
 	}
 	require.NoError(t, db.Create(&legacyChannel).Error)
@@ -119,16 +120,21 @@ func prepareUpstreamBudgetDatabase(t *testing.T, db *gorm.DB) model.Channel {
 	}
 	require.NoError(t, db.Create(&legacyBudget).Error)
 	legacyReservation := model.UpstreamCostReservation{
-		ID:             "synthetic-legacy-reservation",
+		ID:             "synthetic-legacy-reservation-" + suffix,
 		ChannelID:      legacyChannel.Id,
 		PolicyRevision: legacyBudget.Revision,
 		CeilingMicros:  10,
 		SettledMicros:  0,
 		State:          "held",
 		CreatedAt:      time.Now().Unix(),
-		RequestID:      "synthetic-legacy-request",
+		RequestID:      "synthetic-legacy-request-" + suffix,
 	}
 	require.NoError(t, db.Create(&legacyReservation).Error)
+	t.Cleanup(func() {
+		require.NoError(t, db.Where("id = ?", legacyReservation.ID).Delete(&model.UpstreamCostReservation{}).Error)
+		require.NoError(t, db.Where("channel_id = ?", legacyChannel.Id).Delete(&model.UpstreamBudget{}).Error)
+		require.NoError(t, db.Delete(&legacyChannel).Error)
+	})
 
 	require.NoError(t, db.Migrator().DropColumn(&model.UpstreamBudget{}, "provider"))
 	for range 2 {
