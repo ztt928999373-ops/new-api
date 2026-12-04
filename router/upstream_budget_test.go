@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -97,7 +98,7 @@ func setupUpstreamBudgetDB(t *testing.T, kind string) *gorm.DB {
 func prepareUpstreamBudgetDatabase(t *testing.T, db *gorm.DB) model.Channel {
 	t.Helper()
 	require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
-	suffix := strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())
+	suffix := fmt.Sprintf("%x", sha256.Sum256([]byte(t.Name())))[:16]
 	legacyChannel := model.Channel{
 		Type:          constant.ChannelTypeOpenAI,
 		CredentialRef: "synthetic-legacy-openai-reference",
