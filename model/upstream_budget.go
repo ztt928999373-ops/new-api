@@ -61,7 +61,10 @@ func ConfigureUpstreamBudget(ctx context.Context, db *gorm.DB, policy UpstreamBu
 	}
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var channel Channel
-		if tx.Select("id", "status", "type", "credential_ref", "upstream_budget_enabled").Where("id = ? AND type IN ? AND credential_ref <> ?", policy.ChannelID, []int{constant.ChannelTypeOpenAI, constant.ChannelTypeAli}, "").First(&channel).Error != nil {
+		if tx.Select("id", "status", "type", "key", "credential_ref", "upstream_budget_enabled").Where("id = ? AND type IN ? AND credential_ref <> ?", policy.ChannelID, []int{constant.ChannelTypeOpenAI, constant.ChannelTypeAli}, "").First(&channel).Error != nil {
+			return ErrUpstreamBudget
+		}
+		if channel.Type == constant.ChannelTypeAli && channel.Key != "" {
 			return ErrUpstreamBudget
 		}
 		if channel.Type == constant.ChannelTypeAli && policy.Provider != "bailian" {

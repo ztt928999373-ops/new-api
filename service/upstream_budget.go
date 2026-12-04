@@ -62,7 +62,7 @@ func ReadEnabledUpstreamChannel(ctx context.Context, channelID int) (model.Chann
 	var channel model.Channel
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if channelID <= 0 || model.DB == nil || model.DB.WithContext(ctx).Select("id", "status", "type", "credential_ref", "upstream_budget_enabled", "models", "base_url", "other", "settings", "setting", "param_override", "header_override", "model_mapping", "channel_info").First(&channel, channelID).Error != nil || channel.Status != common.ChannelStatusEnabled {
+	if channelID <= 0 || model.DB == nil || model.DB.WithContext(ctx).Select("id", "status", "type", "key", "credential_ref", "upstream_budget_enabled", "models", "base_url", "other", "settings", "setting", "param_override", "header_override", "model_mapping", "channel_info").First(&channel, channelID).Error != nil || channel.Status != common.ChannelStatusEnabled {
 		return channel, ErrUpstreamChannelUnavailable
 	}
 	return channel, nil
