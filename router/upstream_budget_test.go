@@ -1721,3 +1721,116 @@ func TestMockCostCollectionDatabaseMatrix(t *testing.T) {
 		})
 	}
 }
+func TestUpstreamBudgetManagedBailianValidatedHTTP(t *testing.T) {
+	db := setupUpstreamBudgetDB(t, "sqlite")
+	require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
+	base := "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+	channelRow := model.Channel{
+		Type:                  constant.ChannelTypeAli,
+		CredentialRef:         "synthetic-bailian-reference",
+		Name:                  "synthetic-managed-bailian",
+		Status:                common.ChannelStatusEnabled,
+		Models:                "qwen4-max",
+		BaseURL:               &base,
+		UpstreamBudgetEnabled: true,
+	}
+	require.NoError(t, db.Create(&channelRow).Error)
+	t.Cleanup(func() {
+		db.Where("channel_id = ?", channelRow.Id).Delete(&model.UpstreamCostReservation{})
+		db.Where("channel_id = ?", channelRow.Id).Delete(&model.UpstreamBudget{})
+		db.Delete(&channelRow)
+	})
+	policy := model.UpstreamBudget{
+		ChannelID:            channelRow.Id,
+		Provider:             service.UpstreamBudgetProviderBailian,
+		Enabled:              true,
+		LimitMicros:          10,
+		AttemptCeilingMicros: 10,
+		Model:                "qwen4-max",
+		MaxRequestBytes:      4096,
+		MaxOutputTokens:      16,
+		ValidUntil:           time.Now().Unix() + 3600,
+		CeilingConfirmed:     true,
+		CostBasisHash:        strings.Repeat("a", 64),
+	}
+	require.NoError(t, model.ConfigureUpstreamBudget(context.Background(), db, policy, 0))
+	var persisted model.UpstreamBudget
+	require.NoError(t, db.First(&persisted, "channel_id = ?", channelRow.Id).Error)
+	require.Equal(t, service.UpstreamBudgetProviderBailian, persisted.Provider)
+
+	service.InitHttpClient()
+	client := service.GetHttpClient()
+	originalTransport := client.Transport
+	t.Cleanup(func() { client.Transport = originalTransport })
+	var calls atomic.Int64
+	var observed map[string]any
+	client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		if err := common.Unmarshal(body, &observed); err != nil {
+			return nil, err
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"usage":{"prompt_tokens":4,"completion_tokens":2}}`)),
+		}, nil
+	})
+
+	run := func(target, payload string) error {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+		out, err := http.NewRequest(http.MethodPost, target, strings.NewReader(payload))
+		require.NoError(t, err)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId:         channelRow.Id,
+			ChannelType:       constant.ChannelTypeAli,
+			ChannelBaseUrl:    base,
+			UpstreamModelName: "qwen4-max",
+		}}
+		resp, err := channel.DoRequest(c, out, info)
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+
+	valid := `{"model":"qwen4-max","messages":[{"role":"user","content":"synthetic"}],"max_tokens":16,"stream":false,"enable_thinking":false}`
+	for _, tc := range []struct {
+		name    string
+		target  string
+		payload string
+	}{
+		{name: "wrong_model", target: base + "/chat/completions", payload: strings.Replace(valid, "qwen4-max", "qwen4-other", 1)},
+		{name: "untrusted_host", target: "https://evil.example/compatible-mode/v1/chat/completions", payload: valid},
+		{name: "streaming", target: base + "/chat/completions", payload: strings.Replace(valid, `"stream":false`, `"stream":true`, 1)},
+		{name: "thinking_enabled", target: base + "/chat/completions", payload: strings.Replace(valid, `"enable_thinking":false`, `"enable_thinking":true`, 1)},
+		{name: "non_text_message", target: base + "/chat/completions", payload: strings.Replace(valid, `"content":"synthetic"`, `"content":[{"type":"text","text":"synthetic"}]`, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Error(t, run(tc.target, tc.payload))
+			require.Zero(t, calls.Load())
+		})
+	}
+
+	require.NoError(t, run(base+"/chat/completions", valid))
+	require.EqualValues(t, 1, calls.Load())
+	require.Equal(t, "qwen4-max", observed["model"])
+	require.Equal(t, false, observed["enable_thinking"])
+	require.Equal(t, false, observed["stream"])
+
+	var after model.UpstreamBudget
+	require.NoError(t, db.First(&after, "channel_id = ?", channelRow.Id).Error)
+	require.EqualValues(t, 10, after.ChargedMicros)
+	require.Zero(t, after.HeldMicros)
+	var reservations int64
+	require.NoError(t, db.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelRow.Id).Count(&reservations).Error)
+	require.EqualValues(t, 1, reservations)
+
+	require.Error(t, run(base+"/chat/completions", valid))
+	require.EqualValues(t, 1, calls.Load(), "budget exhaustion must stop before a second upstream attempt")
+}
