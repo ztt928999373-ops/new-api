@@ -23,6 +23,7 @@ const MaxUpstreamBudgetMicros int64 = 9_000_000_000_000_000
 
 type UpstreamBudget struct {
 	ChannelID            int    `gorm:"primaryKey;autoIncrement:false" json:"channel_id"`
+	Provider             string `gorm:"size:32" json:"provider"`
 	Enabled              bool   `json:"enabled"`
 	Revision             int64  `json:"revision"`
 	LimitMicros          int64  `json:"limit_micros"`
@@ -60,7 +61,16 @@ func ConfigureUpstreamBudget(ctx context.Context, db *gorm.DB, policy UpstreamBu
 	}
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var channel Channel
-		if tx.Select("id", "status", "upstream_budget_enabled").Where("id = ? AND type = ? AND credential_ref <> ?", policy.ChannelID, constant.ChannelTypeOpenAI, "").First(&channel).Error != nil {
+		if tx.Select("id", "status", "type", "key", "credential_ref", "upstream_budget_enabled").Where("id = ? AND type IN ? AND credential_ref <> ?", policy.ChannelID, []int{constant.ChannelTypeOpenAI, constant.ChannelTypeAli}, "").First(&channel).Error != nil {
+			return ErrUpstreamBudget
+		}
+		if channel.Type == constant.ChannelTypeAli && channel.Key != "" {
+			return ErrUpstreamBudget
+		}
+		if channel.Type == constant.ChannelTypeAli && policy.Provider != "bailian" {
+			return ErrUpstreamBudget
+		}
+		if channel.Type == constant.ChannelTypeOpenAI && policy.Provider != "" && policy.Provider != "openai" {
 			return ErrUpstreamBudget
 		}
 		// Initial activation requires maintenance. Operators must drain calls
@@ -76,7 +86,8 @@ func ConfigureUpstreamBudget(ctx context.Context, db *gorm.DB, policy UpstreamBu
 			query = query.Where("(reconciliation_frozen = ? OR reconciliation_frozen IS NULL)", false)
 		}
 		result := query.Updates(map[string]any{
-			"enabled": policy.Enabled, "revision": expected + 1, "limit_micros": policy.LimitMicros,
+			"provider": policy.Provider,
+			"enabled":  policy.Enabled, "revision": expected + 1, "limit_micros": policy.LimitMicros,
 			"attempt_ceiling_micros": policy.AttemptCeilingMicros, "model": policy.Model,
 			"max_request_bytes": policy.MaxRequestBytes, "max_output_tokens": policy.MaxOutputTokens, "valid_until": policy.ValidUntil,
 			"ceiling_confirmed": policy.CeilingConfirmed, "cost_basis_hash": policy.CostBasisHash,

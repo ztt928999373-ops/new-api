@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/credentialcrypto"
 	"github.com/QuantumNous/new-api/relay/channel"
+	alichannel "github.com/QuantumNous/new-api/relay/channel/ali"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -91,6 +93,77 @@ func setupUpstreamBudgetDB(t *testing.T, kind string) *gorm.DB {
 	})
 	require.NoError(t, db.AutoMigrate(&model.Channel{}))
 	return db
+}
+
+func prepareUpstreamBudgetDatabase(t *testing.T, db *gorm.DB) model.Channel {
+	t.Helper()
+	require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
+	suffix := fmt.Sprintf("%x", sha256.Sum256([]byte(t.Name())))[:16]
+	legacyChannel := model.Channel{
+		Type:          constant.ChannelTypeOpenAI,
+		CredentialRef: "synthetic-legacy-openai-reference",
+		Name:          "synthetic-legacy-openai-budget-" + suffix,
+		Status:        common.ChannelStatusEnabled,
+	}
+	require.NoError(t, db.Create(&legacyChannel).Error)
+	legacyBudget := model.UpstreamBudget{
+		ChannelID:            legacyChannel.Id,
+		Enabled:              false,
+		Revision:             3,
+		LimitMicros:          100,
+		HeldMicros:           20,
+		ChargedMicros:        7,
+		AttemptCeilingMicros: 10,
+		Model:                "legacy-openai-model",
+		MaxRequestBytes:      4096,
+		MaxOutputTokens:      16,
+		ValidUntil:           time.Now().Unix() + 3600,
+	}
+	require.NoError(t, db.Create(&legacyBudget).Error)
+	legacyReservation := model.UpstreamCostReservation{
+		ID:             "synthetic-legacy-reservation-" + suffix,
+		ChannelID:      legacyChannel.Id,
+		PolicyRevision: legacyBudget.Revision,
+		CeilingMicros:  10,
+		SettledMicros:  0,
+		State:          "held",
+		CreatedAt:      time.Now().Unix(),
+		RequestID:      "synthetic-legacy-request-" + suffix,
+	}
+	require.NoError(t, db.Create(&legacyReservation).Error)
+	t.Cleanup(func() {
+		require.NoError(t, db.Where("id = ?", legacyReservation.ID).Delete(&model.UpstreamCostReservation{}).Error)
+		require.NoError(t, db.Where("channel_id = ?", legacyChannel.Id).Delete(&model.UpstreamBudget{}).Error)
+		require.NoError(t, db.Delete(&legacyChannel).Error)
+	})
+
+	require.NoError(t, db.Migrator().DropColumn(&model.UpstreamBudget{}, "provider"))
+	for range 2 {
+		require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
+	}
+	reconnected := reopenUpstreamBudgetDB(t, db)
+	var preservedBudget model.UpstreamBudget
+	require.NoError(t, reconnected.First(&preservedBudget, "channel_id = ?", legacyChannel.Id).Error)
+	require.Equal(t, legacyBudget.ChannelID, preservedBudget.ChannelID)
+	require.Equal(t, legacyBudget.Revision, preservedBudget.Revision)
+	require.Equal(t, legacyBudget.HeldMicros, preservedBudget.HeldMicros)
+	require.Equal(t, legacyBudget.ChargedMicros, preservedBudget.ChargedMicros)
+	require.Empty(t, preservedBudget.Provider, "legacy OpenAI budget rows retain an empty provider after migration")
+	var preservedReservation model.UpstreamCostReservation
+	require.NoError(t, reconnected.First(&preservedReservation, "id = ?", legacyReservation.ID).Error)
+	require.Equal(t, legacyReservation, preservedReservation)
+	return legacyChannel
+}
+
+func reopenUpstreamBudgetDB(t *testing.T, db *gorm.DB) *gorm.DB {
+	t.Helper()
+	reconnected, err := gorm.Open(db.Dialector, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	conn, err := reconnected.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	require.NoError(t, conn.Ping())
+	return reconnected
 }
 
 func TestSupplierCostReadOnlyFiltersDatabaseMatrix(t *testing.T) {
@@ -1718,6 +1791,289 @@ func TestMockCostCollectionDatabaseMatrix(t *testing.T) {
 			var afterHold model.UpstreamCostReservation
 			require.NoError(t, db.First(&afterHold, "id = ?", hold.ID).Error)
 			require.Equal(t, hold, afterHold, "aggregate collection never releases the financial hold")
+		})
+	}
+}
+func TestUpstreamBudgetManagedBailianValidatedHTTP(t *testing.T) {
+	for _, kind := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(kind, func(t *testing.T) {
+			db := setupUpstreamBudgetDB(t, kind)
+			_ = prepareUpstreamBudgetDatabase(t, db)
+			base := "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+			channelRow := model.Channel{
+				Type:                  constant.ChannelTypeAli,
+				CredentialRef:         "synthetic-bailian-reference",
+				Name:                  "synthetic-managed-bailian",
+				Status:                common.ChannelStatusEnabled,
+				Models:                "qwen4-max",
+				BaseURL:               &base,
+				UpstreamBudgetEnabled: true,
+			}
+			require.NoError(t, db.Create(&channelRow).Error)
+			t.Cleanup(func() {
+				require.NoError(t, db.Where("channel_id = ?", channelRow.Id).Delete(&model.UpstreamCostReservation{}).Error)
+				require.NoError(t, db.Where("channel_id = ?", channelRow.Id).Delete(&model.UpstreamBudget{}).Error)
+				require.NoError(t, db.Delete(&channelRow).Error)
+			})
+			policy := model.UpstreamBudget{
+				ChannelID:            channelRow.Id,
+				Provider:             service.UpstreamBudgetProviderBailian,
+				Enabled:              true,
+				LimitMicros:          10,
+				AttemptCeilingMicros: 10,
+				Model:                "qwen4-max",
+				MaxRequestBytes:      4096,
+				MaxOutputTokens:      16,
+				ValidUntil:           time.Now().Unix() + 3600,
+				CeilingConfirmed:     true,
+				CostBasisHash:        strings.Repeat("a", 64),
+			}
+			require.NoError(t, model.ConfigureUpstreamBudget(context.Background(), db, policy, 0))
+			var persisted model.UpstreamBudget
+			require.NoError(t, db.First(&persisted, "channel_id = ?", channelRow.Id).Error)
+			require.Equal(t, service.UpstreamBudgetProviderBailian, persisted.Provider)
+
+			service.InitHttpClient()
+			client := service.GetHttpClient()
+			originalTransport := client.Transport
+			t.Cleanup(func() { client.Transport = originalTransport })
+			var calls atomic.Int64
+			var observed map[string]any
+			client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				if err := common.Unmarshal(body, &observed); err != nil {
+					return nil, err
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"usage":{"prompt_tokens":4,"completion_tokens":2}}`)),
+				}, nil
+			})
+
+			run := func(target, payload string) error {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+				out, err := http.NewRequest(http.MethodPost, target, strings.NewReader(payload))
+				require.NoError(t, err)
+				info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelId:         channelRow.Id,
+					ChannelType:       constant.ChannelTypeAli,
+					ChannelBaseUrl:    base,
+					UpstreamModelName: "qwen4-max",
+				}}
+				resp, err := channel.DoRequest(c, out, info)
+				if resp != nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+				return err
+			}
+
+			valid := `{"model":"qwen4-max","messages":[{"role":"user","content":"synthetic"}],"max_tokens":16,"stream":false,"enable_thinking":false}`
+			for _, tc := range []struct {
+				name    string
+				target  string
+				payload string
+				mutate  func() func()
+			}{
+				{name: "wrong_model", target: base + "/chat/completions", payload: strings.Replace(valid, "qwen4-max", "qwen4-other", 1)},
+				{name: "untrusted_host", target: "https://evil.example/compatible-mode/v1/chat/completions", payload: valid},
+				{name: "streaming", target: base + "/chat/completions", payload: strings.Replace(valid, "\"stream\":false", "\"stream\":true", 1)},
+				{name: "thinking_enabled", target: base + "/chat/completions", payload: strings.Replace(valid, "\"enable_thinking\":false", "\"enable_thinking\":true", 1)},
+				{name: "non_text_message", target: base + "/chat/completions", payload: strings.Replace(valid, "\"content\":\"synthetic\"", "\"content\":[{\"type\":\"text\",\"text\":\"synthetic\"}]", 1)},
+				{name: "provider_mismatch", target: base + "/chat/completions", payload: valid, mutate: func() func() {
+					require.NoError(t, db.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelRow.Id).Update("provider", service.UpstreamBudgetProviderOpenAI).Error)
+					return func() {
+						require.NoError(t, db.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelRow.Id).Update("provider", service.UpstreamBudgetProviderBailian).Error)
+					}
+				}},
+				{name: "missing_policy", target: base + "/chat/completions", payload: valid, mutate: func() func() {
+					require.NoError(t, db.Where("channel_id = ?", channelRow.Id).Delete(&model.UpstreamBudget{}).Error)
+					return func() { require.NoError(t, db.Create(&persisted).Error) }
+				}},
+				{name: "expired_policy", target: base + "/chat/completions", payload: valid, mutate: func() func() {
+					require.NoError(t, db.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelRow.Id).Update("valid_until", time.Now().Unix()-1).Error)
+					return func() {
+						require.NoError(t, db.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelRow.Id).Update("valid_until", persisted.ValidUntil).Error)
+					}
+				}},
+				{name: "disabled_policy", target: base + "/chat/completions", payload: valid, mutate: func() func() {
+					require.NoError(t, db.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelRow.Id).Update("enabled", false).Error)
+					return func() {
+						require.NoError(t, db.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelRow.Id).Update("enabled", true).Error)
+					}
+				}},
+				{name: "request_body_over_limit", target: base + "/chat/completions", payload: strings.Replace(valid, "synthetic", strings.Repeat("x", 5000), 1)},
+				{name: "output_tokens_over_limit", target: base + "/chat/completions", payload: strings.Replace(valid, "\"max_tokens\":16", "\"max_tokens\":17", 1)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if tc.mutate != nil {
+						restore := tc.mutate()
+						defer restore()
+					}
+					var before model.UpstreamBudget
+					budgetErr := db.First(&before, "channel_id = ?", channelRow.Id).Error
+					beforeReservations := int64(0)
+					require.NoError(t, db.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelRow.Id).Count(&beforeReservations).Error)
+					callsBefore := calls.Load()
+					require.Error(t, run(tc.target, tc.payload))
+					require.Equal(t, callsBefore, calls.Load(), "rejection must happen before HTTP transport")
+					var afterReservations int64
+					require.NoError(t, db.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelRow.Id).Count(&afterReservations).Error)
+					require.Equal(t, beforeReservations, afterReservations, "rejection must not create a budget reservation")
+					if errors.Is(budgetErr, gorm.ErrRecordNotFound) {
+						var count int64
+						require.NoError(t, db.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelRow.Id).Count(&count).Error)
+						require.Zero(t, count, "missing-policy rejection must not create a policy")
+					} else {
+						require.NoError(t, budgetErr)
+						var after model.UpstreamBudget
+						require.NoError(t, db.First(&after, "channel_id = ?", channelRow.Id).Error)
+						require.Equal(t, before, after, "rejection must leave the full budget record unchanged")
+					}
+				})
+			}
+
+			require.NoError(t, run(base+"/chat/completions", valid))
+			require.EqualValues(t, 1, calls.Load())
+			require.Equal(t, "qwen4-max", observed["model"])
+			require.Equal(t, false, observed["enable_thinking"])
+			require.Equal(t, false, observed["stream"])
+
+			var after model.UpstreamBudget
+			require.NoError(t, db.First(&after, "channel_id = ?", channelRow.Id).Error)
+			require.EqualValues(t, 10, after.ChargedMicros)
+			require.Zero(t, after.HeldMicros)
+			var reservations int64
+			require.NoError(t, db.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelRow.Id).Count(&reservations).Error)
+			require.EqualValues(t, 1, reservations)
+
+			require.Error(t, run(base+"/chat/completions", valid))
+			require.EqualValues(t, 1, calls.Load(), "budget exhaustion must stop before a second upstream attempt")
+		})
+	}
+}
+
+func TestUpstreamBudgetManagedBailianKeyAdmission(t *testing.T) {
+	for _, kind := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(kind, func(t *testing.T) {
+			db := setupUpstreamBudgetDB(t, kind)
+			_ = prepareUpstreamBudgetDatabase(t, db)
+			base := "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+			newPolicy := func(channelID int) model.UpstreamBudget {
+				return model.UpstreamBudget{
+					ChannelID:            channelID,
+					Provider:             service.UpstreamBudgetProviderBailian,
+					Enabled:              true,
+					LimitMicros:          10,
+					AttemptCeilingMicros: 10,
+					Model:                "qwen4-max",
+					MaxRequestBytes:      4096,
+					MaxOutputTokens:      16,
+					ValidUntil:           time.Now().Unix() + 3600,
+					CeilingConfirmed:     true,
+					CostBasisHash:        strings.Repeat("b", 64),
+				}
+			}
+
+			blocked := model.Channel{
+				Type:                  constant.ChannelTypeAli,
+				Key:                   "synthetic-plaintext-key",
+				CredentialRef:         "synthetic-bailian-reference",
+				Name:                  "synthetic-bailian-key-admission",
+				Status:                common.ChannelStatusManuallyDisabled,
+				Models:                "qwen4-max",
+				BaseURL:               &base,
+				UpstreamBudgetEnabled: true,
+			}
+			require.NoError(t, db.Create(&blocked).Error)
+			t.Cleanup(func() {
+				require.NoError(t, db.Where("channel_id = ?", blocked.Id).Delete(&model.UpstreamCostReservation{}).Error)
+				require.NoError(t, db.Where("channel_id = ?", blocked.Id).Delete(&model.UpstreamBudget{}).Error)
+				require.NoError(t, db.Delete(&blocked).Error)
+			})
+			require.Error(t, model.ConfigureUpstreamBudget(context.Background(), db, newPolicy(blocked.Id), 0))
+			var blockedPolicies int64
+			require.NoError(t, db.Model(&model.UpstreamBudget{}).Where("channel_id = ?", blocked.Id).Count(&blockedPolicies).Error)
+			require.Zero(t, blockedPolicies, "a Bailian channel with a plaintext key cannot enroll in upstream budgeting")
+			require.NoError(t, db.Model(&blocked).Update("key", "").Error)
+			require.NoError(t, model.ConfigureUpstreamBudget(context.Background(), db, newPolicy(blocked.Id), 0), "the same otherwise valid channel and policy must enroll when only the plaintext key is empty")
+			var admitted model.UpstreamBudget
+			require.NoError(t, db.First(&admitted, "channel_id = ?", blocked.Id).Error)
+			require.Equal(t, service.UpstreamBudgetProviderBailian, admitted.Provider)
+
+			channelRow := model.Channel{
+				Type:                  constant.ChannelTypeAli,
+				CredentialRef:         "synthetic-bailian-reference-2",
+				Name:                  "synthetic-managed-bailian-key-gate",
+				Status:                common.ChannelStatusEnabled,
+				Models:                "qwen4-max",
+				BaseURL:               &base,
+				UpstreamBudgetEnabled: true,
+			}
+			require.NoError(t, db.Create(&channelRow).Error)
+			t.Cleanup(func() {
+				require.NoError(t, db.Where("channel_id = ?", channelRow.Id).Delete(&model.UpstreamCostReservation{}).Error)
+				require.NoError(t, db.Where("channel_id = ?", channelRow.Id).Delete(&model.UpstreamBudget{}).Error)
+				require.NoError(t, db.Delete(&channelRow).Error)
+			})
+			require.NoError(t, model.ConfigureUpstreamBudget(context.Background(), db, newPolicy(channelRow.Id), 0))
+			var before model.UpstreamBudget
+			require.NoError(t, db.First(&before, "channel_id = ?", channelRow.Id).Error)
+			var beforeReservations int64
+			require.NoError(t, db.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelRow.Id).Count(&beforeReservations).Error)
+
+			service.InitHttpClient()
+			client := service.GetHttpClient()
+			originalTransport := client.Transport
+			t.Cleanup(func() { client.Transport = originalTransport })
+			var calls atomic.Int64
+			client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"usage":{"prompt_tokens":1,"completion_tokens":1}}`))}, nil
+			})
+
+			payload := `{"model":"qwen4-max","messages":[{"role":"user","content":"synthetic"}],"max_tokens":16,"stream":false,"enable_thinking":false}`
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+			out, err := http.NewRequest(http.MethodPost, base+"/chat/completions", strings.NewReader(payload))
+			require.NoError(t, err)
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelId:         channelRow.Id,
+				ChannelType:       constant.ChannelTypeAli,
+				ChannelBaseUrl:    base,
+				UpstreamModelName: "qwen4-max",
+			}}
+			// This RelayInfo is intentionally retained while the authoritative channel
+			// row is changed, proving the final database check rejects stale selection data.
+			require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", channelRow.Id).Update("key", "synthetic-database-key").Error)
+			current, err := service.ReadEnabledUpstreamChannel(context.Background(), channelRow.Id)
+			require.NoError(t, err)
+			require.Equal(t, "synthetic-database-key", current.Key, "final admission must read the authoritative key column")
+			_, err = channel.DoRequest(c, out, info)
+			require.Error(t, err)
+			require.Zero(t, calls.Load(), "a non-empty authoritative key must stop before HTTP transport")
+			var after model.UpstreamBudget
+			require.NoError(t, db.First(&after, "channel_id = ?", channelRow.Id).Error)
+			require.Equal(t, before, after, "rejected final admission must not change budget balances")
+			var afterReservations int64
+			require.NoError(t, db.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelRow.Id).Count(&afterReservations).Error)
+			require.Equal(t, beforeReservations, afterReservations, "rejected final admission must not create a reservation")
+
+			// Keep a positive control for the same path: restoring the synthetic row to
+			// a managed empty-key shape allows the existing budget and transport flow.
+			require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", channelRow.Id).Update("key", "").Error)
+			response, err := (&alichannel.Adaptor{}).DoRequest(c, info, strings.NewReader(payload))
+			require.NoError(t, err)
+			if response, ok := response.(*http.Response); ok && response != nil {
+				_ = response.Body.Close()
+			}
+			require.EqualValues(t, 1, calls.Load(), "managed Bailian with an empty legacy key remains admissible")
 		})
 	}
 }

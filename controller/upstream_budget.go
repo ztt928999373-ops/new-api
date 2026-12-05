@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -76,11 +77,16 @@ func ConfigureUpstreamBudget(c *gin.Context) {
 		return
 	}
 	var ch model.Channel
-	if model.DB.First(&ch, id).Error != nil || ch.Type != constant.ChannelTypeOpenAI || ch.CredentialRef == "" || ch.Key != "" {
+	if model.DB.First(&ch, id).Error != nil || !service.IsSupportedUpstreamBudgetChannel(&ch) {
 		c.JSON(400, gin.H{"success": false, "code": "UPSTREAM_BUDGET_UNSUPPORTED"})
 		return
 	}
 	input.ChannelID = id
+	if ch.Type == constant.ChannelTypeAli {
+		input.Provider = service.UpstreamBudgetProviderBailian
+	} else {
+		input.Provider = service.UpstreamBudgetProviderOpenAI
+	}
 	if input.Enabled {
 		if !input.CeilingConfirmed || len(input.CostBasis) < 16 || len(input.CostBasis) > 2048 {
 			c.JSON(400, gin.H{"success": false, "code": "UPSTREAM_COST_BOUND_CONFIRMATION_REQUIRED"})

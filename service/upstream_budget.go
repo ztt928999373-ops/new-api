@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -22,13 +23,46 @@ const UpstreamBudgetProtectedKey = "upstream_budget_protected_channel"
 
 var ErrUpstreamChannelUnavailable = errors.New("upstream channel unavailable")
 
+const (
+	UpstreamBudgetProviderOpenAI  = "openai"
+	UpstreamBudgetProviderBailian = "bailian"
+)
+
+// IsSupportedUpstreamBudgetChannel is the configuration-side allowlist. It
+// deliberately accepts only the managed channel shapes whose final request
+// boundary can be checked without reading a supplier secret.
+func IsSupportedUpstreamBudgetChannel(channel *model.Channel) bool {
+	if channel == nil || channel.CredentialRef == "" || channel.Key != "" {
+		return false
+	}
+	if channel.Type == constant.ChannelTypeOpenAI {
+		return true
+	}
+	return isManagedBailianChannel(*channel)
+}
+
+func isManagedBailianChannel(channel model.Channel) bool {
+	if channel.Type != constant.ChannelTypeAli || channel.CredentialRef == "" || channel.Key != "" {
+		return false
+	}
+	if channel.BaseURL == nil || !ValidateBailianBaseURL(*channel.BaseURL) || channel.Models != "qwen4-max" || channel.Other != "" || channel.OtherSettings != "" || channel.ChannelInfo.IsMultiKey {
+		return false
+	}
+	for _, value := range []*string{channel.Setting, channel.ParamOverride, channel.HeaderOverride, channel.ModelMapping} {
+		if value != nil && *value != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // ReadEnabledUpstreamChannel checks the authoritative row at the final send
 // boundary. Selection snapshots and budget flags cannot authorize dispatch.
 func ReadEnabledUpstreamChannel(ctx context.Context, channelID int) (model.Channel, error) {
 	var channel model.Channel
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if channelID <= 0 || model.DB == nil || model.DB.WithContext(ctx).Select("id", "status", "type", "credential_ref", "upstream_budget_enabled").First(&channel, channelID).Error != nil || channel.Status != common.ChannelStatusEnabled {
+	if channelID <= 0 || model.DB == nil || model.DB.WithContext(ctx).Select("id", "status", "type", "key", "credential_ref", "upstream_budget_enabled", "models", "base_url", "other", "settings", "setting", "param_override", "header_override", "model_mapping", "channel_info").First(&channel, channelID).Error != nil || channel.Status != common.ChannelStatusEnabled {
 		return channel, ErrUpstreamChannelUnavailable
 	}
 	return channel, nil
@@ -91,19 +125,31 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 	if err != nil {
 		return nil, err
 	}
-	// Managed Bailian has no supported, verified cost-admission policy yet.
-	// A false marker or declared ceiling must not authorize a payable attempt.
-	if channel.Type == constant.ChannelTypeAli && channel.CredentialRef != "" {
+	managedBailian := isManagedBailianChannel(channel)
+	if channel.Type == constant.ChannelTypeAli && channel.CredentialRef != "" && !managedBailian {
 		return nil, model.ErrUpstreamBudget
 	}
 	if !channel.UpstreamBudgetEnabled {
+		if managedBailian {
+			return nil, model.ErrUpstreamBudget
+		}
 		return nil, nil
 	}
 	var p model.UpstreamBudget
 	if model.DB.WithContext(ctx).First(&p, "channel_id = ?", channelID).Error != nil || !p.Enabled || !p.CeilingConfirmed || len(p.CostBasisHash) != 64 || p.ValidUntil <= time.Now().Unix() || p.MaxRequestBytes < 1 || p.MaxRequestBytes > 1<<20 || p.MaxOutputTokens < 1 || p.MaxOutputTokens > 32768 {
 		return nil, model.ErrUpstreamBudget
 	}
-	if common.DebugEnabled || common.TLSInsecureSkipVerify || channelType != constant.ChannelTypeOpenAI || req.Method != "POST" || c.Request.URL.Path != "/v1/chat/completions" || req.URL.Scheme != "https" || req.URL.Host != "api.openai.com" || req.URL.User != nil || req.URL.EscapedPath() != "/v1/chat/completions" || req.URL.RawQuery != "" || req.URL.Fragment != "" || req.Body == nil {
+	if managedBailian {
+		if p.Provider != UpstreamBudgetProviderBailian || p.Model != "qwen4-max" || channelType != constant.ChannelTypeAli || !validBailianRequestURL(channel, req.URL) {
+			return nil, model.ErrUpstreamBudget
+		}
+	} else if p.Provider != "" && p.Provider != UpstreamBudgetProviderOpenAI {
+		return nil, model.ErrUpstreamBudget
+	}
+	if common.DebugEnabled || common.TLSInsecureSkipVerify || (!managedBailian && channelType != constant.ChannelTypeOpenAI) || req.Method != "POST" || c.Request.URL.Path != "/v1/chat/completions" || req.URL.User != nil || req.URL.RawQuery != "" || req.URL.Fragment != "" || req.Body == nil {
+		return nil, model.ErrUpstreamBudget
+	}
+	if !managedBailian && (req.URL.Scheme != "https" || req.URL.Host != "api.openai.com" || req.URL.EscapedPath() != "/v1/chat/completions") {
 		return nil, model.ErrUpstreamBudget
 	}
 	data, err := io.ReadAll(io.LimitReader(req.Body, p.MaxRequestBytes+1))
@@ -118,6 +164,10 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 	for key := range fields {
 		switch key {
 		case "model", "messages", "max_tokens", "max_completion_tokens", "n", "stream", "stream_options":
+		case "enable_thinking":
+			if !managedBailian {
+				return nil, model.ErrUpstreamBudget
+			}
 		default:
 			return nil, model.ErrUpstreamBudget
 		}
@@ -171,8 +221,21 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 		if string(stream) == "null" || common.Unmarshal(stream, &value) != nil {
 			return nil, model.ErrUpstreamBudget
 		}
+		if managedBailian && value {
+			return nil, model.ErrUpstreamBudget
+		}
+	}
+	if managedBailian {
+		thinking, ok := fields["enable_thinking"]
+		var value bool
+		if !ok || string(thinking) == "null" || common.Unmarshal(thinking, &value) != nil || value {
+			return nil, model.ErrUpstreamBudget
+		}
 	}
 	if options, ok := fields["stream_options"]; ok {
+		if managedBailian {
+			return nil, model.ErrUpstreamBudget
+		}
 		var value map[string]bool
 		if common.Unmarshal(options, &value) != nil {
 			return nil, model.ErrUpstreamBudget
@@ -201,4 +264,15 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 	}
 	c.Header("X-Upstream-Reservation-ID", r.ID)
 	return &UpstreamBudgetAttempt{id: r.ID, db: model.DB}, nil
+}
+
+func validBailianRequestURL(channel model.Channel, target *url.URL) bool {
+	if channel.BaseURL == nil || target == nil {
+		return false
+	}
+	base, err := url.Parse(*channel.BaseURL)
+	if err != nil || target.Scheme != "https" || target.Host != base.Host || target.Port() != "" || target.Path != "/compatible-mode/v1/chat/completions" {
+		return false
+	}
+	return true
 }
