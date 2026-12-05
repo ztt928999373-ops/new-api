@@ -327,7 +327,20 @@ fi
 [[ -f $previous_restore_state/keyring/supplier.ring ]]
 grep -Fq 'Restore loaded into new volumes; app was not started.' "$tmp/previous-restore.out"
 echo 'PREVIOUS_7153_BACKUP_RESTORE=PASS (keyring backup restored with its historical image and config identity)'
-
+sed -i "s#^APP_IMAGE_ID=.*#APP_IMAGE_ID=$historic_config#" "$previous_backup/versions.txt"
+(cd "$previous_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt supplier.ring.enc > SHA256SUMS)
+chmod 600 "$previous_backup/versions.txt" "$previous_backup/SHA256SUMS"
+previous_cross_id_state="$tmp/previous-cross-id-state"
+if bash "$test_manager" restore "$previous_cross_id_state" "$previous_backup" >"$tmp/previous-cross-id.out" 2>&1; then
+  echo 'PREVIOUS_7153_CROSS_IMAGE_ID=FAIL' >&2
+  exit 1
+fi
+grep -Fq 'Backup image ID does not match the manifest and config digests for its approved image.' "$tmp/previous-cross-id.out"
+[[ ! -e $previous_cross_id_state ]]
+echo 'PREVIOUS_7153_CROSS_IMAGE_ID=PASS (bc610398 config ID rejected before state creation)'
+sed -i "s#^APP_IMAGE_ID=.*#APP_IMAGE_ID=$legacy_config#" "$previous_backup/versions.txt"
+(cd "$previous_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt supplier.ring.enc > SHA256SUMS)
+chmod 600 "$previous_backup/versions.txt" "$previous_backup/SHA256SUMS"
 sed -i 's#^APP_CONFIG_DIGEST=.*#APP_CONFIG_DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#' "$previous_backup/versions.txt"
 (cd "$previous_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt supplier.ring.enc > SHA256SUMS)
 chmod 600 "$previous_backup/versions.txt" "$previous_backup/SHA256SUMS"
@@ -361,6 +374,20 @@ fi
 [[ -f $legacy_restore_state/keyring/supplier.ring ]]
 grep -Fq 'Restore loaded into new volumes; app was not started.' "$tmp/legacy-restore.out"
 echo 'LEGACY_PRE_UPGRADE_RESTORE=PASS (empty keyring initialized, app remains stopped)'
+sed -i "s#^APP_IMAGE_ID=.*#APP_IMAGE_ID=$legacy_config#" "$legacy_backup/versions.txt"
+(cd "$legacy_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt > SHA256SUMS)
+chmod 600 "$legacy_backup/versions.txt" "$legacy_backup/SHA256SUMS"
+historic_cross_id_state="$tmp/historic-cross-id-state"
+if bash "$test_manager" restore "$historic_cross_id_state" "$legacy_backup" >"$tmp/historic-cross-id.out" 2>&1; then
+  echo 'HISTORIC_BC610_CROSS_IMAGE_ID=FAIL' >&2
+  exit 1
+fi
+grep -Fq 'Backup image ID does not match the manifest and config digests for its approved image.' "$tmp/historic-cross-id.out"
+[[ ! -e $historic_cross_id_state ]]
+echo 'HISTORIC_BC610_CROSS_IMAGE_ID=PASS (7153f13 config ID rejected before state creation)'
+sed -i "s#^APP_IMAGE_ID=.*#APP_IMAGE_ID=$historic_config#" "$legacy_backup/versions.txt"
+(cd "$legacy_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt > SHA256SUMS)
+chmod 600 "$legacy_backup/versions.txt" "$legacy_backup/SHA256SUMS"
 sed -i 's/^APP_IMAGE_REF=.*/APP_IMAGE_REF=ghcr.io\/ztt928999373-ops\/suanjie-api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/' "$legacy_backup/versions.txt"
 (cd "$legacy_backup" && sha256sum database.dump app-data.tar secrets.env versions.txt > SHA256SUMS)
 chmod 600 "$legacy_backup/versions.txt" "$legacy_backup/SHA256SUMS"
@@ -395,7 +422,7 @@ if env MOCK_RUNTIME_ID="$mock_manifest" MOCK_DESCRIPTOR_DIGEST="$mock_manifest" 
   echo 'RESTORE_RUNTIME_IDENTITY=FAIL (controlled Compose stop was not reached)' >&2
   exit 1
 fi
-if ! grep -Fq 'mock compose config stop' "$tmp/restore.out" || grep -Fq 'Backup image ID is not an approved runtime identity' "$tmp/restore.out"; then
+if ! grep -Fq 'mock compose config stop' "$tmp/restore.out" || grep -Fq 'Backup image ID does not match the manifest and config digests for its approved image.' "$tmp/restore.out"; then
   cat "$tmp/restore.out" >&2
   echo 'RESTORE_CROSS_BACKEND_BACKUP_ID=FAIL (backup ID validation or controlled stop mismatch)' >&2
   exit 1
@@ -410,7 +437,7 @@ if bash "$test_manager" restore "$restore_bad_state" "$restore_backup" >"$tmp/re
   echo 'RESTORE_WRONG_RUNTIME_ID=FAIL' >&2
   exit 1
 fi
-grep -Fq 'Backup image ID is not an approved runtime identity' "$tmp/restore-bad.out"
+grep -Fq 'Backup image ID does not match the manifest and config digests for its approved image.' "$tmp/restore-bad.out"
 [[ ! -e $restore_bad_state ]]
 echo 'RESTORE_WRONG_RUNTIME_ID=PASS (rejected before state creation)'
 
@@ -453,9 +480,8 @@ grep -Fqx '      EXPECTED_MANIFEST_DIGEST: sha256:48b24819d54e2a1d0d31486978ddaf
 grep -Fqx '      EXPECTED_CONFIG_DIGEST: sha256:3e40965f507e189dba61faba396c72e3e671a9cfadfda80f21878e401037c1d2' "$repo/.github/workflows/deploy-02c-lifecycle-acceptance.yml"
 grep -Fq 'verify_image "$image"' "$here/manage.sh"
 grep -Fq '== "$runtime_image_id"' "$here/manage.sh"
-grep -Fq 'approved_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}"' "$here/manage.sh"
+grep -Fq 'approved_runtime_image_id' "$here/manage.sh"
 grep -Fq 'APP_IMAGE_REF=$legacy_image' "$here/manage.sh"
 grep -Fq 'APP_IMAGE_REF=$historic_image' "$here/manage.sh"
-grep -Fq 'approved_legacy_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}"' "$here/manage.sh"
 grep -Fq 'SMOKE_RESOURCE_CLEANUP' "$here/manage.sh"
 echo 'COMPOSE_AND_LIFECYCLE_TARGETS=PASS'

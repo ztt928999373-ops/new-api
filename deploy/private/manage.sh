@@ -112,12 +112,7 @@ verify_image() {
 }
 
 approved_runtime_image_id() {
-    [[ $1 == "$config_digest" || $1 == "$manifest_digest" ]]
-}
-
-approved_legacy_runtime_image_id() {
-    [[ $1 == "$legacy_config_digest" || $1 == "$legacy_manifest_digest" ||
-       $1 == "$historic_config_digest" || $1 == "$historic_manifest_digest" ]]
+    [[ $1 == "$2" || $1 == "$3" ]]
 }
 
 validate_pg() {
@@ -304,43 +299,41 @@ case $action in
         version_count=$(wc -l < "$backup/versions.txt")
         [[ $version_count == 5 || $version_count == 7 ]] || die 'Backup version manifest has an invalid line count.'
         mapfile -t backup_version_lines < "$backup/versions.txt"
-        legacy_backup=false
         if [[ ( $version_count == 5 || $version_count == 7 ) &&
               ${backup_version_lines[0]} == "SOURCE_REVISION=$legacy_source_revision" &&
               ${backup_version_lines[1]} == "APP_IMAGE_REF=$legacy_image" &&
               ${backup_version_lines[2]} == "DEPLOY_TOOL_REVISION=$legacy_tool_revision" &&
               ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
               ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]]; then
-            legacy_backup=true
+            expected_backup_manifest_digest=$legacy_manifest_digest
+            expected_backup_config_digest=$legacy_config_digest
         elif [[ $version_count == 5 &&
                 ${backup_version_lines[0]} == "SOURCE_REVISION=$historic_source_revision" &&
                 ${backup_version_lines[1]} == "APP_IMAGE_REF=$historic_image" &&
                 ${backup_version_lines[2]} == "DEPLOY_TOOL_REVISION=$historic_tool_revision" &&
                 ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
                 ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]]; then
-            legacy_backup=true
+            expected_backup_manifest_digest=$historic_manifest_digest
+            expected_backup_config_digest=$historic_config_digest
         elif [[ ${backup_version_lines[0]} == "SOURCE_REVISION=$revision" &&
                 ${backup_version_lines[1]} == "APP_IMAGE_REF=$image" &&
                 ${backup_version_lines[2]} =~ ^DEPLOY_TOOL_REVISION=[0-9a-f]{40}$ &&
                 ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
                 ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]]; then
-            legacy_backup=false
+            expected_backup_manifest_digest=$manifest_digest
+            expected_backup_config_digest=$config_digest
         else
             die 'Backup requires a current or specifically approved legacy deployment identity.'
         fi
         if [[ $version_count == 7 ]]; then
-            expected_config_digest=$config_digest
-            [[ $legacy_backup == false ]] || expected_config_digest=$legacy_config_digest
             [[ ${backup_version_lines[5]} == 'KEYRING_BACKUP_FORMAT=1' &&
-               ${backup_version_lines[6]} == "APP_CONFIG_DIGEST=$expected_config_digest" ]] || die 'Backup keyring or application config identity is invalid.'
+               ${backup_version_lines[6]} == "APP_CONFIG_DIGEST=$expected_backup_config_digest" ]] || die 'Backup keyring or application config identity is invalid.'
             [[ -f $backup/supplier.ring.enc && ! -L $backup/supplier.ring.enc && -O $backup/supplier.ring.enc && $(stat -c %a "$backup/supplier.ring.enc") == 600 ]] || die 'Encrypted keyring backup is missing or not owner-only.'
             check_keyring_backup_key
         fi
-        if [[ $legacy_backup == true ]]; then
-            approved_legacy_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}" || die 'Backup image ID is not an approved legacy runtime identity.'
-        else
-            approved_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}" || die 'Backup image ID is not an approved runtime identity for the pinned manifest.'
-        fi
+        approved_runtime_image_id "${backup_version_lines[4]#APP_IMAGE_ID=}" \
+            "$expected_backup_config_digest" "$expected_backup_manifest_digest" ||
+            die 'Backup image ID does not match the manifest and config digests for its approved image.'
         # Recompute only the fixed files, rather than opening arbitrary paths from a manifest.
         backup_files=(database.dump app-data.tar secrets.env versions.txt)
         [[ $version_count != 7 ]] || backup_files+=(supplier.ring.enc)
