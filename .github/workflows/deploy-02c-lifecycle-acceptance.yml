@@ -20,9 +20,9 @@ jobs:
     permissions:
       contents: read
     env:
-      EXPECTED_SOURCE_SHA: 7153f13d25a9573e7c782c3646cac8f2b5c0e4f1
-      EXPECTED_MANIFEST_DIGEST: sha256:d84c16f373bf4c40473b2d86aeac11f3223cdf90d7814e114ae2116d8a7eabc0
-      EXPECTED_CONFIG_DIGEST: sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237
+      EXPECTED_SOURCE_SHA: fe93204679e85566a965cb452f165089f814e008
+      EXPECTED_MANIFEST_DIGEST: sha256:48b24819d54e2a1d0d31486978ddaffe9cdc6e6b4aec28ffdb514f30dcc39d64
+      EXPECTED_CONFIG_DIGEST: sha256:3e40965f507e189dba61faba396c72e3e671a9cfadfda80f21878e401037c1d2
       POSTGRES_IMAGE: docker.io/library/postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
     steps:
       - name: Checkout exact reviewed mainline commit
@@ -47,7 +47,7 @@ jobs:
           [[ "$(gh api repos/ztt928999373-ops/new-api/git/ref/heads/product/v1 --jq '.object.sha')" == "$GITHUB_SHA" ]]
           grep -Fqx "    image: ghcr.io/ztt928999373-ops/suanjie-api@$EXPECTED_MANIFEST_DIGEST" deploy/private/compose.yml
           grep -Fqx "readonly expected_revision=$EXPECTED_SOURCE_SHA" deploy/private/persistence-acceptance.sh
-          [[ "$EXPECTED_CONFIG_DIGEST" == 'sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237' ]]
+          [[ "$EXPECTED_CONFIG_DIGEST" == 'sha256:3e40965f507e189dba61faba396c72e3e671a9cfadfda80f21878e401037c1d2' ]]
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
