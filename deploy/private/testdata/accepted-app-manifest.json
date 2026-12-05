@@ -3,7 +3,7 @@
   "mediaType": "application/vnd.oci.image.manifest.v1+json",
   "config": {
     "mediaType": "application/vnd.oci.image.config.v1+json",
-    "digest": "sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237",
+    "digest": "sha256:3e40965f507e189dba61faba396c72e3e671a9cfadfda80f21878e401037c1d2",
     "size": 2095
   },
   "layers": [
@@ -32,5 +32,8 @@
       "digest": "sha256:2bfde05fb46a6bc34952413d4b9dc5c7555ebfcbde4c611632ccd4e7754c477b",
       "size": 93
     }
-  ]
+  ],
+  "annotations": {
+    "org.opencontainers.image.description": "synthetic manifest for isolated deployment helper tests; not a published image"
+  }
 }

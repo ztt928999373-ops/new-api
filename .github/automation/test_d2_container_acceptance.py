@@ -34,9 +34,9 @@ class Guards(unittest.TestCase):
         return d2.Acceptance(self.root, {})
 
     def test_pinned_image_matches_published_release_and_license_files(self):
-        self.assertEqual(d2.IMAGE, 'ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c')
-        self.assertEqual(d2.REVISION, 'bc610398bc61fb5822399bd357ff8fb8488b9be6')
-        self.assertEqual(d2.CONFIG, 'sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5')
+        self.assertEqual(d2.IMAGE, 'ghcr.io/ztt928999373-ops/suanjie-api@sha256:48b24819d54e2a1d0d31486978ddaffe9cdc6e6b4aec28ffdb514f30dcc39d64')
+        self.assertEqual(d2.REVISION, 'fe93204679e85566a965cb452f165089f814e008')
+        self.assertEqual(d2.CONFIG, 'sha256:3e40965f507e189dba61faba396c72e3e671a9cfadfda80f21878e401037c1d2')
         self.assertEqual(d2.LICENSES, {
             'LICENSE': '8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef',
             'NOTICE': '528067fcdf4f9d7e3fdb489d02cbdd36a0efa63fc2eb1686340612c26beb9f33',
@@ -51,7 +51,7 @@ class Guards(unittest.TestCase):
     def test_report_distinguishes_image_source_from_acceptance_tool_commit(self):
         tool_sha = 'a' * 40
         job = d2.Acceptance(self.root, {'GITHUB_SHA': tool_sha})
-        self.assertEqual(job.report['image_revision'], 'bc610398bc61fb5822399bd357ff8fb8488b9be6')
+        self.assertEqual(job.report['image_revision'], 'fe93204679e85566a965cb452f165089f814e008')
         self.assertEqual(job.report['config_digest'], d2.CONFIG)
         self.assertEqual(job.report['acceptance_tool_sha'], tool_sha)
         self.assertNotEqual(job.report['image_revision'], job.report['acceptance_tool_sha'])

@@ -6,14 +6,19 @@ export LC_ALL=C
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(git -C "$here" rev-parse --show-toplevel)
-revision=7153f13d25a9573e7c782c3646cac8f2b5c0e4f1
-image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:d84c16f373bf4c40473b2d86aeac11f3223cdf90d7814e114ae2116d8a7eabc0'
-config_digest='sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237'
-legacy_source_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
-legacy_tool_revision=853ce7c757ca8c8b25445db2dbd49b797be46db5
-legacy_image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c'
-legacy_manifest_digest=sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c
-legacy_config_digest=sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5
+revision=fe93204679e85566a965cb452f165089f814e008
+image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:48b24819d54e2a1d0d31486978ddaffe9cdc6e6b4aec28ffdb514f30dcc39d64'
+config_digest='sha256:3e40965f507e189dba61faba396c72e3e671a9cfadfda80f21878e401037c1d2'
+legacy_source_revision=7153f13d25a9573e7c782c3646cac8f2b5c0e4f1
+legacy_tool_revision=11dedba961ad6bf6769ca278086e8a49568bc75f
+legacy_image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:d84c16f373bf4c40473b2d86aeac11f3223cdf90d7814e114ae2116d8a7eabc0'
+legacy_manifest_digest=sha256:d84c16f373bf4c40473b2d86aeac11f3223cdf90d7814e114ae2116d8a7eabc0
+legacy_config_digest=sha256:767c7469efb6379e98a932df07da075ff51eda164efddc57802c8fe69fcfd237
+historic_source_revision=bc610398bc61fb5822399bd357ff8fb8488b9be6
+historic_tool_revision=853ce7c757ca8c8b25445db2dbd49b797be46db5
+historic_image='ghcr.io/ztt928999373-ops/suanjie-api@sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c'
+historic_manifest_digest=sha256:78d938a85610ee99849ddb21696688924437801c29b56741eae90baf5e105c4c
+historic_config_digest=sha256:d3f249518a8820895b11d182823fdba450efcfaed754ca20e4969caf9784b3c5
 manifest_digest=${image##*@}
 tool_revision=$(git -C "$repo" rev-parse HEAD)
 source_url=https://github.com/ztt928999373-ops/new-api
@@ -111,7 +116,8 @@ approved_runtime_image_id() {
 }
 
 approved_legacy_runtime_image_id() {
-    [[ $1 == "$legacy_config_digest" || $1 == "$legacy_manifest_digest" ]]
+    [[ $1 == "$legacy_config_digest" || $1 == "$legacy_manifest_digest" ||
+       $1 == "$historic_config_digest" || $1 == "$historic_manifest_digest" ]]
 }
 
 validate_pg() {
@@ -299,12 +305,19 @@ case $action in
         [[ $version_count == 5 || $version_count == 7 ]] || die 'Backup version manifest has an invalid line count.'
         mapfile -t backup_version_lines < "$backup/versions.txt"
         legacy_backup=false
-        if [[ $version_count == 5 &&
+        if [[ ( $version_count == 5 || $version_count == 7 ) &&
               ${backup_version_lines[0]} == "SOURCE_REVISION=$legacy_source_revision" &&
               ${backup_version_lines[1]} == "APP_IMAGE_REF=$legacy_image" &&
               ${backup_version_lines[2]} == "DEPLOY_TOOL_REVISION=$legacy_tool_revision" &&
               ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
               ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]]; then
+            legacy_backup=true
+        elif [[ $version_count == 5 &&
+                ${backup_version_lines[0]} == "SOURCE_REVISION=$historic_source_revision" &&
+                ${backup_version_lines[1]} == "APP_IMAGE_REF=$historic_image" &&
+                ${backup_version_lines[2]} == "DEPLOY_TOOL_REVISION=$historic_tool_revision" &&
+                ${backup_version_lines[3]} == "POSTGRES_IMAGE=$pg_image" &&
+                ${backup_version_lines[4]} =~ ^APP_IMAGE_ID=(sha256:[0-9a-f]{64})$ ]]; then
             legacy_backup=true
         elif [[ ${backup_version_lines[0]} == "SOURCE_REVISION=$revision" &&
                 ${backup_version_lines[1]} == "APP_IMAGE_REF=$image" &&
@@ -316,8 +329,10 @@ case $action in
             die 'Backup requires a current or specifically approved legacy deployment identity.'
         fi
         if [[ $version_count == 7 ]]; then
+            expected_config_digest=$config_digest
+            [[ $legacy_backup == false ]] || expected_config_digest=$legacy_config_digest
             [[ ${backup_version_lines[5]} == 'KEYRING_BACKUP_FORMAT=1' &&
-               ${backup_version_lines[6]} == "APP_CONFIG_DIGEST=$config_digest" ]] || die 'Backup keyring or application config identity is invalid.'
+               ${backup_version_lines[6]} == "APP_CONFIG_DIGEST=$expected_config_digest" ]] || die 'Backup keyring or application config identity is invalid.'
             [[ -f $backup/supplier.ring.enc && ! -L $backup/supplier.ring.enc && -O $backup/supplier.ring.enc && $(stat -c %a "$backup/supplier.ring.enc") == 600 ]] || die 'Encrypted keyring backup is missing or not owner-only.'
             check_keyring_backup_key
         fi
