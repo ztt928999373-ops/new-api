@@ -703,8 +703,27 @@ func TestManagedBailianAuthenticatedBudgetSettlement(t *testing.T) {
 	require.EqualValues(t, 1, deniedReservations)
 	require.NoError(t, model.DB.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelID).Update("limit_micros", 1000).Error)
 
+	// Budget denials refund their pre-consumed wallet and token quota asynchronously.
+	// Wait for both to return to the post-settlement snapshot before making the
+	// balance-zero assertion, so a pending refund cannot race that assertion.
+	require.Eventually(t, func() bool {
+		if gopool.WorkerCount() != 0 {
+			return false
+		}
+		var userAfterRefunds model.User
+		if err := model.DB.First(&userAfterRefunds, user.Id).Error; err != nil {
+			return false
+		}
+		var tokenAfterRefunds model.Token
+		if err := model.DB.First(&tokenAfterRefunds, token.Id).Error; err != nil {
+			return false
+		}
+		return userAfterRefunds.Quota == userAfter.Quota && userAfterRefunds.UsedQuota == userAfter.UsedQuota &&
+			tokenAfterRefunds.RemainQuota == tokenAfter.RemainQuota && tokenAfterRefunds.UsedQuota == tokenAfter.UsedQuota
+	}, 5*time.Second, 10*time.Millisecond, "budget denials did not restore wallet and token quota")
+
 	// A zero wallet blocks the request before dispatch and leaves the upstream
-	// budget unchanged. Restore the synthetic test balance immediately.
+	// budget unchanged. Restore the synthetic test balance after the request.
 	require.NoError(t, model.DeltaUpdateUserQuota(user.Id, -userAfter.Quota))
 	beforeCalls = calls.Load()
 	require.GreaterOrEqual(t, invoke(clientKey).Code, 400)
