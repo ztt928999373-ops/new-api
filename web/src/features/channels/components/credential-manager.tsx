@@ -350,7 +350,9 @@ export function CredentialManager(props: {
         }}
         title={t('Change credential status?')}
         desc={t(
-          'Revocation is irreversible. This does not change channel availability.'
+          pendingStatus === 'revoked'
+            ? 'Revocation is irreversible. This does not change channel availability.'
+            : 'Credentials are never displayed. Channel availability and credential status are separate.'
         )}
         destructive={pendingStatus === 'revoked'}
         isLoading={busy}
