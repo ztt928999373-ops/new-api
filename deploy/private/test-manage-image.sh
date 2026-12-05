@@ -31,7 +31,7 @@ mock_manifest="sha256:$(printf '%s' "$manifest_raw" | sha256sum | cut -d ' ' -f 
 mock_image="ghcr.io/ztt928999373-ops/suanjie-api@$mock_manifest"
 mkdir -m 700 -p "$test_manager_dir"
 cp "$here/manage.sh" "$here/compose.yml" "$here/compose.smoke.yml" "$here/init-db.sql" "$here/smoke.mjs" "$here/log-retention.sh" "$test_manager_dir/"
-sed -i "s#^image='$image'$#image='$mock_image'#" "$test_manager"
+sed -i "s|^image='$image'$|image='$mock_image'|" "$test_manager"
 [[ $(grep -c "^image='$mock_image'$" "$test_manager") == 1 ]] || {
   echo 'Isolated manager fixture did not receive the synthetic test digest.' >&2
   exit 1
