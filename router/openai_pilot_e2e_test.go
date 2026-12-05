@@ -3,6 +3,8 @@ package router
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -28,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/credentialcrypto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/service/credentials"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/bytedance/gopkg/util/gopool"
@@ -42,6 +45,73 @@ func TestBailianPilotAuthenticatedSettlement(t *testing.T) { testPilotAuthentica
 type pilotTransport func(*http.Request) (*http.Response, error)
 
 func (f pilotTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type syntheticBudgetKeyProvider struct {
+	key []byte
+}
+
+func newSyntheticBudgetKeyProvider() (*syntheticBudgetKeyProvider, error) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		clear(key)
+		return nil, credentialcrypto.ErrUnavailable
+	}
+	return &syntheticBudgetKeyProvider{key: key}, nil
+}
+
+func (p *syntheticBudgetKeyProvider) EncryptDEK(ctx context.Context, dek, aad []byte) (credentialcrypto.WrappedDEK, error) {
+	if err := ctx.Err(); err != nil {
+		return credentialcrypto.WrappedDEK{}, credentialcrypto.ErrUnavailable
+	}
+	block, err := aes.NewCipher(p.key)
+	if err != nil {
+		return credentialcrypto.WrappedDEK{}, credentialcrypto.ErrUnavailable
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return credentialcrypto.WrappedDEK{}, credentialcrypto.ErrUnavailable
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return credentialcrypto.WrappedDEK{}, credentialcrypto.ErrUnavailable
+	}
+	return credentialcrypto.WrappedDEK{KeyVersion: "synthetic-v1", Nonce: nonce, Ciphertext: gcm.Seal(nil, nonce, dek, aad)}, nil
+}
+
+func (p *syntheticBudgetKeyProvider) DecryptDEK(ctx context.Context, wrapped credentialcrypto.WrappedDEK, aad []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil || wrapped.KeyVersion != "synthetic-v1" {
+		return nil, credentialcrypto.ErrUnavailable
+	}
+	block, err := aes.NewCipher(p.key)
+	if err != nil {
+		return nil, credentialcrypto.ErrUnavailable
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, credentialcrypto.ErrUnavailable
+	}
+	return gcm.Open(nil, wrapped.Nonce, wrapped.Ciphertext, aad)
+}
+
+func (p *syntheticBudgetKeyProvider) RotateKEK(context.Context) (string, error) {
+	return "synthetic-v1", credentialcrypto.ErrUnavailable
+}
+
+func (p *syntheticBudgetKeyProvider) RewrapDEK(ctx context.Context, wrapped credentialcrypto.WrappedDEK, aad []byte) (credentialcrypto.WrappedDEK, error) {
+	dek, err := p.DecryptDEK(ctx, wrapped, aad)
+	if err != nil {
+		return credentialcrypto.WrappedDEK{}, credentialcrypto.ErrUnavailable
+	}
+	defer clear(dek)
+	return p.EncryptDEK(ctx, dek, aad)
+}
+
+func (p *syntheticBudgetKeyProvider) GetKeyVersion(ctx context.Context) (string, error) {
+	if ctx.Err() != nil {
+		return "", credentialcrypto.ErrUnavailable
+	}
+	return "synthetic-v1", nil
+}
 func testPilotAuthenticatedSettlement(t *testing.T, bailian bool) {
 	require.NoError(t, i18n.Init())
 	scenarios := []string{"ordinary", "replaced", "stream", "retry", "failure", "timeout", "interrupted", "insufficient", "invalid_token", "disabled", "revoked", "concurrent"}
@@ -348,6 +418,381 @@ func testPilotAuthenticatedSettlement(t *testing.T, bailian bool) {
 
 		})
 	}
+}
+
+func TestManagedBailianAuthenticatedBudgetSettlement(t *testing.T) {
+	oldDB, oldLog := model.DB, model.LOG_DB
+	t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLog })
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.Option{}, &model.UserSession{}, &model.UserAccessToken{}, &model.AuditLog{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.UpstreamBudget{}, &model.UpstreamCostReservation{}, &model.SupplierCostStatement{}, &model.Ability{}, &model.Token{}, &model.User{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
+	require.NoError(t, authz.Init(model.DB))
+
+	master, sessionSecret := common.IsMasterNode, common.SessionSecret
+	common.IsMasterNode, common.SessionSecret = true, "synthetic-bailian-budget-session"
+	t.Cleanup(func() { common.IsMasterNode, common.SessionSecret = master, sessionSecret })
+	register, passwordRegister, passwordLogin := common.RegisterEnabled, common.PasswordRegisterEnabled, common.PasswordLoginEnabled
+	memory, batch, consume, retries, relayTimeout := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RetryTimes, common.RelayTimeout
+	common.RegisterEnabled, common.PasswordRegisterEnabled, common.PasswordLoginEnabled = false, false, false
+	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RetryTimes, common.RelayTimeout = false, false, true, 3, 1
+	t.Cleanup(func() {
+		common.RegisterEnabled, common.PasswordRegisterEnabled, common.PasswordLoginEnabled = register, passwordRegister, passwordLogin
+		common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RetryTimes, common.RelayTimeout = memory, batch, consume, retries, relayTimeout
+		service.InitHttpClient()
+	})
+	defer func() {
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond, "asynchronous relay work did not drain")
+	}()
+
+	baseURL := "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+	t.Setenv("BAILIAN_BASE_URL", baseURL)
+	t.Setenv("BAILIAN_ALLOWED_MODELS", "qwen4-max")
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"qwen4-max":0.002}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	previousGroups := ratio_setting.GroupRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1,"svip":1,"bailian-pilot":1}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroups)) })
+
+	provider, err := newSyntheticBudgetKeyProvider()
+	require.NoError(t, err)
+	t.Cleanup(func() { clear(provider.key) })
+	store := &credentials.Store{DB: model.DB, Environment: "test", ProviderID: "local-test", Provider: provider}
+	require.NoError(t, store.MigrateSchema())
+	previousResolver := service.SetChannelCredentialResolver(&credentials.Resolver{Environment: "test", Repository: store, Providers: map[string]credentialcrypto.KeyProvider{"local-test": provider}, Audit: store})
+	t.Cleanup(func() { service.SetChannelCredentialResolver(previousResolver) })
+
+	admin := model.User{Username: "synthetic-bailian-admin", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "synthetic-bailian-admin"}
+	require.NoError(t, model.DB.Create(&admin).Error)
+	adminSession, err := service.CreateLoginSession(admin.Id, "synthetic", "127.0.0.1", "synthetic-test")
+	require.NoError(t, err)
+	user := model.User{Username: "synthetic-bailian-user", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "bailian-pilot", Quota: 1000000, AffCode: "synthetic-bailian-user"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	userSession, err := service.CreateLoginSession(user.Id, "synthetic", "127.0.0.1", "synthetic-test")
+	require.NoError(t, err)
+
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	SetApiRouter(engine)
+	SetRelayRouter(engine)
+	api := func(method, path, bearer string, payload any) *httptest.ResponseRecorder {
+		body, marshalErr := common.Marshal(payload)
+		require.NoError(t, marshalErr)
+		req := httptest.NewRequest(method, path, strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+
+	createdToken := api(http.MethodPost, "/api/token/", userSession.AccessToken, map[string]any{"name": "synthetic-bailian-client", "remain_quota": 1000000, "expired_time": -1, "group": "bailian-pilot", "model_limits_enabled": true, "model_limits": "qwen4-max"})
+	require.Equal(t, http.StatusOK, createdToken.Code, createdToken.Body.String())
+	var token model.Token
+	require.NoError(t, model.DB.Where("user_id = ?", user.Id).First(&token).Error)
+	generatedKey := api(http.MethodPost, fmt.Sprintf("/api/token/%d/key", token.Id), userSession.AccessToken, map[string]any{})
+	require.Equal(t, http.StatusOK, generatedKey.Code, generatedKey.Body.String())
+	var generatedKeyResponse struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(generatedKey.Body.Bytes(), &generatedKeyResponse))
+	require.True(t, generatedKeyResponse.Success)
+	clientKey, ok := generatedKeyResponse.Data["key"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, clientKey)
+
+	prepare := api(http.MethodPost, "/api/channel/bailian-integration", adminSession.AccessToken, map[string]any{"name": "synthetic-bailian", "model": "qwen4-max", "key": "synthetic-bailian-upstream-key"})
+	require.Equal(t, http.StatusOK, prepare.Code, prepare.Body.String())
+	var prepared struct {
+		Data struct {
+			ID int `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(prepare.Body.Bytes(), &prepared))
+	channelID := prepared.Data.ID
+	require.Positive(t, channelID)
+	var channelRow model.Channel
+	require.NoError(t, model.DB.First(&channelRow, channelID).Error)
+	require.Equal(t, "", channelRow.Key)
+	require.NotEmpty(t, channelRow.CredentialRef)
+	require.Equal(t, common.ChannelStatusManuallyDisabled, channelRow.Status)
+	var encryptedCredential credentials.StoredVersion
+	require.NoError(t, model.DB.First(&encryptedCredential, "credential_id = ? AND version = ?", channelRow.CredentialRef, 1).Error)
+	require.NotEmpty(t, encryptedCredential.Envelope)
+	require.NotContains(t, encryptedCredential.Envelope, "synthetic-bailian-upstream-key")
+
+	budgetBody := map[string]any{
+		"enabled": true, "expected_revision": 0, "limit_micros": 1000,
+		"attempt_ceiling_micros": 100, "model": "qwen4-max", "max_request_bytes": 4096,
+		"max_output_tokens": 16, "valid_until": time.Now().Unix() + 3600,
+		"ceiling_confirmed": true, "cost_basis": "synthetic reviewed ceiling basis",
+	}
+	configured := api(http.MethodPut, fmt.Sprintf("/api/channel/%d/upstream-budget", channelID), adminSession.AccessToken, budgetBody)
+	require.Equal(t, http.StatusOK, configured.Code, configured.Body.String())
+	var configuredResponse struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(configured.Body.Bytes(), &configuredResponse))
+	require.True(t, configuredResponse.Success)
+	var budgetBefore model.UpstreamBudget
+	require.NoError(t, model.DB.First(&budgetBefore, "channel_id = ?", channelID).Error)
+	require.Equal(t, service.UpstreamBudgetProviderBailian, budgetBefore.Provider)
+	require.True(t, budgetBefore.Enabled)
+
+	enabled := api(http.MethodPost, fmt.Sprintf("/api/channel/%d/status", channelID), adminSession.AccessToken, map[string]any{"status": common.ChannelStatusEnabled})
+	require.Equal(t, http.StatusOK, enabled.Code, enabled.Body.String())
+	require.False(t, common.TLSInsecureSkipVerify)
+	require.False(t, common.DebugEnabled)
+	var channelStatus model.Channel
+	require.NoError(t, model.DB.First(&channelStatus, channelID).Error)
+	require.Equal(t, common.ChannelStatusEnabled, channelStatus.Status)
+
+	service.InitHttpClient()
+	client := service.GetHttpClient()
+	originalTransport := client.Transport
+	t.Cleanup(func() { client.Transport = originalTransport })
+	var calls atomic.Int32
+	var responseMode atomic.Int32
+	cancelDispatch := make(chan struct{}, 1)
+	client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		require.Equal(t, "https", req.URL.Scheme)
+		require.Equal(t, "ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com", req.URL.Host)
+		require.Equal(t, baseURL+"/chat/completions", req.URL.String())
+		require.Equal(t, req.URL.Host, req.Host)
+		require.Equal(t, "Bearer synthetic-bailian-upstream-key", req.Header.Get("Authorization"))
+		body, readErr := io.ReadAll(req.Body)
+		require.NoError(t, readErr)
+		var request map[string]any
+		require.NoError(t, common.Unmarshal(body, &request))
+		require.Equal(t, "qwen4-max", request["model"])
+		require.Equal(t, false, request["stream"])
+		require.Equal(t, false, request["enable_thinking"])
+		require.Equal(t, float64(16), request["max_tokens"])
+		switch responseMode.Load() {
+		case 1:
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"synthetic rate limit"}}`))}, nil
+		case 2:
+			return &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"synthetic server failure"}}`))}, nil
+		case 3:
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		case 4:
+			cancelDispatch <- struct{}{}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		default:
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"synthetic-bailian-response","model":"qwen4-max","choices":[{"index":0,"message":{"role":"assistant","content":"synthetic answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}}`))}, nil
+		}
+	})
+
+	modelsResponse := api(http.MethodGet, "/v1/models", clientKey, nil)
+	require.Equal(t, http.StatusOK, modelsResponse.Code, modelsResponse.Body.String())
+	require.Contains(t, modelsResponse.Body.String(), "qwen4-max")
+	requestBody := `{"model":"qwen4-max","messages":[{"role":"user","content":"synthetic prompt"}],"max_tokens":16,"stream":false,"enable_thinking":false}`
+	invokeContext := func(ctx context.Context, bearer string) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(requestBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		engine.ServeHTTP(response, req)
+		return response
+	}
+	invoke := func(bearer string) *httptest.ResponseRecorder {
+		return invokeContext(context.Background(), bearer)
+	}
+	// The exact client payload exercises the production authenticated relay DTO.
+	response := invoke(clientKey)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), "synthetic answer")
+	require.EqualValues(t, 1, calls.Load(), "managed Bailian relay must dispatch exactly once even when global retry is nonzero")
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+
+	var userAfter model.User
+	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+	var tokenAfter model.Token
+	require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
+	var consumeLog model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).First(&consumeLog).Error)
+	require.Equal(t, 11, consumeLog.PromptTokens)
+	require.Equal(t, 3, consumeLog.CompletionTokens)
+	require.NotContains(t, consumeLog.Content+consumeLog.Other, "synthetic-bailian-upstream-key")
+	require.NotContains(t, consumeLog.Content+consumeLog.Other, clientKey)
+	require.Equal(t, 14, consumeLog.PromptTokens+consumeLog.CompletionTokens)
+	userCharge := consumeLog.Quota
+	require.Equal(t, 1000, userCharge, "synthetic legacy price and 1.0 group ratio settle the 11+3 token usage to this exact quota")
+	require.Equal(t, 1000000-userCharge, userAfter.Quota)
+	require.Equal(t, userCharge, userAfter.UsedQuota)
+	require.Equal(t, 1000000-userCharge, tokenAfter.RemainQuota)
+	require.Equal(t, userCharge, tokenAfter.UsedQuota)
+
+	var reservation model.UpstreamCostReservation
+	require.NoError(t, model.DB.Where("channel_id = ?", channelID).First(&reservation).Error)
+	require.Equal(t, "ceiling_charged", reservation.State)
+	require.EqualValues(t, 100, reservation.CeilingMicros)
+	require.Equal(t, reservation.CeilingMicros, reservation.SettledMicros)
+	var budgetAfter model.UpstreamBudget
+	require.NoError(t, model.DB.First(&budgetAfter, "channel_id = ?", channelID).Error)
+	require.Zero(t, budgetAfter.HeldMicros)
+	require.Equal(t, int64(100), budgetAfter.ChargedMicros)
+
+	estimated := int64(100)
+	statementPayload := map[string]any{"account": "synthetic-account", "bill": "synthetic-bill-1", "line": "synthetic-line-1", "currency": "USD", "reservation_id": reservation.ID, "actual_micros": 7, "estimated_micros": estimated, "evidence": "synthetic structured bill evidence", "confirmed_final_bill": true}
+	statement := api(http.MethodPost, fmt.Sprintf("/api/channel/%d/upstream-budget/statements", channelID), adminSession.AccessToken, statementPayload)
+	require.Equal(t, http.StatusOK, statement.Code, statement.Body.String())
+	var statementResult struct {
+		Success bool                        `json:"success"`
+		Data    model.SupplierCostStatement `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(statement.Body.Bytes(), &statementResult))
+	require.True(t, statementResult.Success)
+	require.Equal(t, "settled", statementResult.Data.State)
+	require.EqualValues(t, 7, statementResult.Data.ActualMicros, "synthetic bill amount is a mock reconciliation datum, not a supplier invoice")
+	require.EqualValues(t, 100, statementResult.Data.CeilingMicros)
+	var reconciled model.UpstreamBudget
+	require.NoError(t, model.DB.First(&reconciled, "channel_id = ?", channelID).Error)
+	require.Zero(t, reconciled.HeldMicros)
+	require.EqualValues(t, 7, reconciled.ChargedMicros)
+	require.EqualValues(t, 1, calls.Load(), "reconciliation must not dispatch another upstream request")
+
+	// Authentication and channel/budget denial paths remain inside the same
+	// production router and must stop before the mock transport.
+	beforeCalls := calls.Load()
+	invalidToken := invoke("invalid-synthetic-token")
+	require.Equal(t, http.StatusUnauthorized, invalidToken.Code, invalidToken.Body.String())
+	require.Equal(t, beforeCalls, calls.Load())
+	var reservationCount int64
+	require.NoError(t, model.DB.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelID).Count(&reservationCount).Error)
+	require.EqualValues(t, 1, reservationCount)
+
+	// Disabled channel is rejected by the live channel-selection path.
+	disabled := api(http.MethodPost, fmt.Sprintf("/api/channel/%d/status", channelID), adminSession.AccessToken, map[string]any{"status": common.ChannelStatusManuallyDisabled})
+	require.Equal(t, http.StatusOK, disabled.Code, disabled.Body.String())
+	beforeCalls = calls.Load()
+	require.GreaterOrEqual(t, invoke(clientKey).Code, 400)
+	require.Equal(t, beforeCalls, calls.Load())
+	enabled = api(http.MethodPost, fmt.Sprintf("/api/channel/%d/status", channelID), adminSession.AccessToken, map[string]any{"status": common.ChannelStatusEnabled})
+	require.Equal(t, http.StatusOK, enabled.Code, enabled.Body.String())
+
+	// A valid authenticated request with a missing budget is denied before
+	// transport and does not create a reservation or alter held/charged totals.
+	beforeBudget := reconciled
+	require.NoError(t, model.DB.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelID).Update("enabled", false).Error)
+	beforeCalls = calls.Load()
+	require.GreaterOrEqual(t, invoke(clientKey).Code, 400)
+	require.Equal(t, beforeCalls, calls.Load())
+	var deniedReservations int64
+	require.NoError(t, model.DB.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelID).Count(&deniedReservations).Error)
+	require.EqualValues(t, 1, deniedReservations)
+	var disabledBudget model.UpstreamBudget
+	require.NoError(t, model.DB.First(&disabledBudget, "channel_id = ?", channelID).Error)
+	require.Equal(t, beforeBudget.HeldMicros, disabledBudget.HeldMicros)
+	require.Equal(t, beforeBudget.ChargedMicros, disabledBudget.ChargedMicros)
+	require.NoError(t, model.DB.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelID).Update("enabled", true).Error)
+
+	// Exhaustion is a separate fail-closed path: the authenticated request is
+	// rejected without a new reservation or transport dispatch.
+	require.NoError(t, model.DB.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelID).Update("limit_micros", reconciled.ChargedMicros).Error)
+	beforeCalls = calls.Load()
+	require.GreaterOrEqual(t, invoke(clientKey).Code, 400)
+	require.Equal(t, beforeCalls, calls.Load())
+	require.NoError(t, model.DB.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelID).Count(&deniedReservations).Error)
+	require.EqualValues(t, 1, deniedReservations)
+	require.NoError(t, model.DB.Model(&model.UpstreamBudget{}).Where("channel_id = ?", channelID).Update("limit_micros", 1000).Error)
+
+	// A zero wallet blocks the request before dispatch and leaves the upstream
+	// budget unchanged. Restore the synthetic test balance immediately.
+	require.NoError(t, model.DeltaUpdateUserQuota(user.Id, -userAfter.Quota))
+	beforeCalls = calls.Load()
+	require.GreaterOrEqual(t, invoke(clientKey).Code, 400)
+	require.Equal(t, beforeCalls, calls.Load())
+	var userWithoutQuota model.User
+	require.NoError(t, model.DB.First(&userWithoutQuota, user.Id).Error)
+	require.Zero(t, userWithoutQuota.Quota)
+	require.NoError(t, model.DeltaUpdateUserQuota(user.Id, userAfter.Quota))
+	require.NoError(t, model.DB.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelID).Count(&deniedReservations).Error)
+	require.EqualValues(t, 1, deniedReservations)
+
+	// Credential disablement is evaluated by the request-lifetime lease resolver;
+	// reactivation then proves this check did not damage the managed record.
+	credentialActor := credentials.Principal{TenantID: "default", UserID: fmt.Sprint(admin.Id), PlatformOperator: true}
+	credentialHead, err := store.Metadata(context.Background(), credentialActor, channelRow.CredentialRef)
+	require.NoError(t, err)
+	require.NoError(t, store.SetStatus(context.Background(), credentialActor, credentialHead.ID, credentialHead.Revision, "disabled"))
+	beforeCalls = calls.Load()
+	require.GreaterOrEqual(t, invoke(clientKey).Code, 400)
+	require.Equal(t, beforeCalls, calls.Load())
+	require.NoError(t, store.SetStatus(context.Background(), credentialActor, credentialHead.ID, credentialHead.Revision+1, "active"))
+
+	// Upstream HTTP failures and a timed out attempt are sent exactly once.
+	// User quota is refunded while the conservative upstream ceiling remains
+	// charged because each request may have reached the supplier.
+	for index, failureMode := range []int32{1, 2, 3} {
+		responseMode.Store(failureMode)
+		beforeCalls = calls.Load()
+		failureResponse := invoke(clientKey)
+		require.GreaterOrEqual(t, failureResponse.Code, 400, failureResponse.Body.String())
+		require.EqualValues(t, beforeCalls+1, calls.Load(), "managed request must not retry HTTP or timeout failures")
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+		var userAfterFailure model.User
+		require.NoError(t, model.DB.First(&userAfterFailure, user.Id).Error)
+		require.Equal(t, userAfter.Quota, userAfterFailure.Quota, "failed client requests must refund user quota")
+		var budgetAfterFailure model.UpstreamBudget
+		require.NoError(t, model.DB.First(&budgetAfterFailure, "channel_id = ?", channelID).Error)
+		require.Zero(t, budgetAfterFailure.HeldMicros)
+		require.Equal(t, beforeBudget.ChargedMicros+int64(index+1)*100, budgetAfterFailure.ChargedMicros)
+	}
+
+	responseMode.Store(4)
+	beforeCalls = calls.Load()
+	requestContext, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+	cancelledResponse := make(chan *httptest.ResponseRecorder, 1)
+	go func() { cancelledResponse <- invokeContext(requestContext, clientKey) }()
+	select {
+	case <-cancelDispatch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("mock upstream was not reached for cancellation case")
+	}
+	cancelRequest()
+	select {
+	case rec := <-cancelledResponse:
+		require.GreaterOrEqual(t, rec.Code, 400, rec.Body.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled relay request did not finish")
+	}
+	require.EqualValues(t, beforeCalls+1, calls.Load(), "client cancellation must not replay the outbound request")
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	var userAfterCancellation model.User
+	require.NoError(t, model.DB.First(&userAfterCancellation, user.Id).Error)
+	require.Equal(t, userAfter.Quota, userAfterCancellation.Quota, "cancelled client request must refund the user reservation")
+	require.Equal(t, userAfter.UsedQuota, userAfterCancellation.UsedQuota)
+	var tokenAfterFailures model.Token
+	require.NoError(t, model.DB.First(&tokenAfterFailures, token.Id).Error)
+	require.Equal(t, tokenAfter.RemainQuota, tokenAfterFailures.RemainQuota)
+	require.Equal(t, tokenAfter.UsedQuota, tokenAfterFailures.UsedQuota)
+	var consumeCount int64
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Count(&consumeCount).Error)
+	require.EqualValues(t, 1, consumeCount, "only the successful synthetic request may remain charged to the user")
+	var accessEventCount int64
+	require.NoError(t, model.DB.Model(&credentials.AccessEvent{}).Where("credential_id = ? AND outcome = ?", channelRow.CredentialRef, "authorized").Count(&accessEventCount).Error)
+	require.Positive(t, accessEventCount, "the channel's exact CredentialRef must be leased and audited before dispatch")
+	var finalReservations int64
+	require.NoError(t, model.DB.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", channelID).Count(&finalReservations).Error)
+	require.EqualValues(t, 5, finalReservations, "one successful request plus four possibly-dispatched failures")
+	var allLogs []model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ?", user.Id).Find(&allLogs).Error)
+	for _, entry := range allLogs {
+		require.NotContains(t, entry.Content+entry.Other, "synthetic-bailian-upstream-key")
+		require.NotContains(t, entry.Content+entry.Other, clientKey)
+	}
+	var budgetAfterCancellation model.UpstreamBudget
+	require.NoError(t, model.DB.First(&budgetAfterCancellation, "channel_id = ?", channelID).Error)
+	require.Zero(t, budgetAfterCancellation.HeldMicros)
+	require.Equal(t, int64(407), budgetAfterCancellation.ChargedMicros, "the mock bill reconciled the successful reservation to 7 micro-units; four possibly-dispatched failures retain 100 each")
 }
 
 // TestClosedCustomerLoop uses the production management and relay routes. Only
