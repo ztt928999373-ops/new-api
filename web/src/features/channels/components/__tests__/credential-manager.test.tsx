@@ -95,6 +95,37 @@ test('creation clears the secret and loads safe metadata for a disabled channel'
   )
   expect(localStorage.getItem('synthetic-secret')).toBeNull()
 })
+test('disabling a credential uses separate status confirmation copy', async () => {
+  vi.mocked(api.request)
+    .mockResolvedValueOnce({
+      data: { success: true, managed: true, data: metadata },
+    })
+    .mockResolvedValueOnce({ data: { success: true } })
+    .mockResolvedValueOnce({
+      data: {
+        success: true,
+        managed: true,
+        data: { ...metadata, status: 'disabled', revision: 2 },
+      },
+    })
+  mount(42)
+  fireEvent.click(screen.getByText('Secure credential'))
+  await screen.findByText('synthetic-reference')
+  fireEvent.click(screen.getByRole('button', { name: 'Disable credential' }))
+
+  const confirm = screen.getByRole('alertdialog')
+  expect(
+    within(confirm).getByText(
+      'Credentials are never displayed. Channel availability and credential status are separate.'
+    )
+  ).toBeInTheDocument()
+  expect(
+    within(confirm).queryByText(
+      'Revocation is irreversible. This does not change channel availability.'
+    )
+  ).not.toBeInTheDocument()
+})
+
 test('refresh and revocation use current revision and permanently hide replacement', async () => {
   vi.mocked(api.request)
     .mockResolvedValueOnce({
@@ -113,6 +144,11 @@ test('refresh and revocation use current revision and permanently hide replaceme
   await screen.findByText('synthetic-reference')
   fireEvent.click(screen.getByRole('button', { name: 'Revoke credential' }))
   const confirm = screen.getByRole('alertdialog')
+  expect(
+    within(confirm).getByText(
+      'Revocation is irreversible. This does not change channel availability.'
+    )
+  ).toBeInTheDocument()
   fireEvent.click(within(confirm).getByRole('button', { name: 'Continue' }))
   await screen.findByText('revoked')
   expect(screen.queryByLabelText('New API Key')).not.toBeInTheDocument()
