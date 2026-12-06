@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,6 +133,41 @@ func TestRedisQuotaCachePreservesAtomicDebitAgainstStaleUserUpdate(t *testing.T)
 	assert.Equal(t, 600, cached.Quota, "the stale profile write must preserve the real Redis quota debit")
 	assert.Equal(t, "updated@example.invalid", cached.Email)
 	assert.Equal(t, 600, getUserQuotaFromDB(t, user.Id))
+
+	concurrentUser := User{
+		Username: "redis-quota-concurrent-user", Password: "password",
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
+		Quota: 1000, AffCode: "redis-quota-concurrent-aff",
+	}
+	require.NoError(t, DB.Create(&concurrentUser).Error)
+	require.NoError(t, populateUserCache(concurrentUser))
+	var start sync.WaitGroup
+	var workers sync.WaitGroup
+	var reservedCount atomic.Int32
+	start.Add(1)
+	for range 20 {
+		workers.Go(func() {
+			start.Wait()
+			result, reserveErr := cacheTryReserveUserQuota(concurrentUser.Id, 100)
+			if reserveErr != nil {
+				t.Errorf("reserve quota in Redis: %v", reserveErr)
+				return
+			}
+			if result == cacheQuotaOK {
+				reservedCount.Add(1)
+				return
+			}
+			if result != cacheQuotaInsufficient {
+				t.Errorf("unexpected concurrent Redis reservation result: %d", result)
+			}
+		})
+	}
+	start.Done()
+	workers.Wait()
+	assert.EqualValues(t, 10, reservedCount.Load(), "real Redis must atomically admit exactly the available quota")
+	concurrentCached, err := GetUserCache(concurrentUser.Id)
+	require.NoError(t, err)
+	assert.Zero(t, concurrentCached.Quota, "concurrent reservations must not overdraw the Redis cache")
 
 	require.NoError(t, client.Close())
 	reserved, err = TryReserveUserQuota(user.Id, 500)
