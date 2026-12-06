@@ -146,7 +146,8 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 	} else if p.Provider != "" && p.Provider != UpstreamBudgetProviderOpenAI {
 		return nil, model.ErrUpstreamBudget
 	}
-	if common.DebugEnabled || common.TLSInsecureSkipVerify || (!managedBailian && channelType != constant.ChannelTypeOpenAI) || req.Method != "POST" || c.Request.URL.Path != "/v1/chat/completions" || req.URL.User != nil || req.URL.RawQuery != "" || req.URL.Fragment != "" || req.Body == nil {
+	playgroundManagedOpenAI := c.Request.URL.Path == "/pg/chat/completions" && channel.Type == constant.ChannelTypeOpenAI && channel.CredentialRef != "" && channel.Key == ""
+	if common.DebugEnabled || common.TLSInsecureSkipVerify || (!managedBailian && channelType != constant.ChannelTypeOpenAI) || req.Method != "POST" || (c.Request.URL.Path != "/v1/chat/completions" && !playgroundManagedOpenAI) || req.URL.User != nil || req.URL.RawQuery != "" || req.URL.Fragment != "" || req.Body == nil {
 		return nil, model.ErrUpstreamBudget
 	}
 	if !managedBailian && (req.URL.Scheme != "https" || req.URL.Host != "api.openai.com" || req.URL.EscapedPath() != "/v1/chat/completions") {

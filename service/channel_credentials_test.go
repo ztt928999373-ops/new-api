@@ -79,6 +79,15 @@ func TestManagedRequestPollingCacheAndRevocation(t *testing.T) {
 	old := SetChannelCredentialResolver(&credentials.Resolver{Environment: "test", Repository: s, Providers: map[string]credentialcrypto.KeyProvider{"local-test": p}, Audit: s})
 	t.Cleanup(func() { SetChannelCredentialResolver(old) })
 	model.InitChannelCache()
+	for _, path := range []string{"/v1/chat/completions", "/pg/chat/completions"} {
+		cached, err := model.CacheGetChannel(ch.Id)
+		require.NoError(t, err)
+		requestContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+		requestContext.Request = httptest.NewRequest(http.MethodPost, path, nil)
+		_, err = BindChannelCredentialRequest(requestContext, cached, 123)
+		require.NoError(t, err, "managed credentials must bind for supported chat entry %s", path)
+		ReleaseChannelCredentialRequest(requestContext)
+	}
 	var live *gin.Context
 	for i, want := range []int{0, 2, 0, 2, 0, 2} {
 		cached, err := model.CacheGetChannel(ch.Id)

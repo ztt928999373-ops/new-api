@@ -1134,6 +1134,42 @@ func TestUpstreamBudgetWebSocketRoutes(t *testing.T) {
 	}
 }
 
+func TestUpstreamBudgetManagedOpenAIPlaygroundHTTP(t *testing.T) {
+	db := setupUpstreamBudgetDB(t, "sqlite")
+	require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
+	ch, _ := syntheticBudgetChannel(t, db)
+	service.InitHttpClient()
+	client := service.GetHttpClient()
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	var calls atomic.Int64
+	client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		require.Equal(t, "https://api.openai.com/v1/chat/completions", req.URL.String())
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("synthetic response"))}, nil
+	})
+
+	const payload = `{"model":"synthetic-model","messages":[{"role":"user","content":"synthetic-prompt"}],"max_tokens":16}`
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(payload))
+	c.Set(service.UpstreamBudgetManagedKey, true)
+	out, err := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions", strings.NewReader(payload))
+	require.NoError(t, err)
+	resp, err := channel.DoRequest(c, out, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: ch.Id, ChannelType: constant.ChannelTypeOpenAI}})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, calls.Load())
+	require.NoError(t, resp.Body.Close())
+
+	var budget model.UpstreamBudget
+	require.NoError(t, db.First(&budget, "channel_id = ?", ch.Id).Error)
+	require.EqualValues(t, 10, budget.ChargedMicros)
+	require.Zero(t, budget.HeldMicros)
+	var reservations []model.UpstreamCostReservation
+	require.NoError(t, db.Where("channel_id = ?", ch.Id).Find(&reservations).Error)
+	require.Len(t, reservations, 1)
+	require.Equal(t, "ceiling_charged", reservations[0].State)
+}
+
 func TestUpstreamBudgetCancellationAndUnsupportedProtocols(t *testing.T) {
 	db := setupUpstreamBudgetDB(t, "sqlite")
 	require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))

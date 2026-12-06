@@ -168,7 +168,7 @@ const channelRequestLeaseKey = "supplier_credential_request_lease"
 // the previous lease and restore its parent context; they never reuse plaintext.
 func BindChannelCredentialRequest(c *gin.Context, ch *model.Channel, userID int) (*model.Channel, error) {
 	ReleaseChannelCredentialRequest(c)
-	if c.Request == nil || c.Request.URL.Path != "/v1/chat/completions" {
+	if c.Request == nil || (c.Request.URL.Path != "/v1/chat/completions" && c.Request.URL.Path != "/pg/chat/completions") {
 		return nil, credentialcrypto.ErrUnavailable
 	}
 	parent := c.Request.Context()
