@@ -36,9 +36,9 @@ func generateCreemSignature(payload string, secret string) string {
 // 验证Creem webhook签名
 func verifyCreemSignature(payload string, signature string, secret string) bool {
 	if secret == "" {
-		logger.LogWarn(context.Background(), common.LogText("Creem webhook secret is not configured test_mode=%t signature=%q body=%q", setting.CreemTestMode, signature, payload))
+		logger.LogWarn(context.Background(), common.LogText("Creem webhook secret is not configured test_mode=%t body_bytes=%d signature_present=%t sensitive_fields=omitted", setting.CreemTestMode, len(payload), signature != ""))
 		if setting.CreemTestMode {
-			logger.LogInfo(context.Background(), common.LogText("Creem webhook signature check skipped reason=test_mode signature=%q body=%q", signature, payload))
+			logger.LogInfo(context.Background(), common.LogText("Creem webhook signature check skipped reason=test_mode body_bytes=%d signature_present=%t sensitive_fields=omitted", len(payload), signature != ""))
 			return true
 		}
 		return false

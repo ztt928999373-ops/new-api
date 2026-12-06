@@ -383,6 +383,23 @@ func TestPaymentWebhookSensitiveLogsOmitPayloads(t *testing.T) {
 		}
 	})
 
+	t.Run("Creem missing secret test mode", func(t *testing.T) {
+		setting.CreemWebhookSecret = ""
+		setting.CreemTestMode = true
+		var logs bytes.Buffer
+		gin.DefaultWriter, gin.DefaultErrorWriter = &logs, &logs
+
+		const syntheticBody = "{\"event\":\"synthetic-test-event\"}"
+		const syntheticSignature = "synthetic-test-signature"
+		assert.True(t, verifyCreemSignature(syntheticBody, syntheticSignature, setting.CreemWebhookSecret))
+		assert.Contains(t, logs.String(), "reason=test_mode")
+		assert.Contains(t, logs.String(), "body_bytes=")
+		assert.Contains(t, logs.String(), "signature_present=true")
+		assert.Contains(t, logs.String(), "sensitive_fields=omitted")
+		assert.NotContains(t, logs.String(), syntheticBody)
+		assert.NotContains(t, logs.String(), syntheticSignature)
+	})
+
 	t.Run("Waffo", func(t *testing.T) {
 		privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 		require.NoError(t, err)
