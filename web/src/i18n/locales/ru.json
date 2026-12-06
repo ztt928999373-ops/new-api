@@ -7528,5 +7528,10 @@
   "Mock or upstream authentication succeeded; model not verified.": "Mock or upstream authentication succeeded; model not verified.",
   "Legacy edit, key viewing, copying and channel probes are unsupported for managed channels. Use credential operations here.": "Legacy edit, key viewing, copying and channel probes are unsupported for managed channels. Use credential operations here.",
   "Prepare secure Bailian channel": "Подготовить защищённый канал Bailian",
-  "Bailian Beijing pilot. Channel remains disabled; no real API calls are authorized.": "Пилот Bailian в Пекине. Канал остаётся отключённым; реальные вызовы API не разрешены."
+  "Bailian Beijing pilot. Channel remains disabled; no real API calls are authorized.": "Пилот Bailian в Пекине. Канал остаётся отключённым; реальные вызовы API не разрешены.",
+  "Restricted text mode": "Ограниченный текстовый режим",
+  "Use a limited text parameter set for managed budget channels.": "Используйте ограниченный набор текстовых параметров для каналов с управляемым бюджетом.",
+  "Enable restricted text mode": "Включить ограниченный текстовый режим",
+  "Only max_tokens is sent, and it must be greater than zero.": "Передаётся только max_tokens, его значение должно быть больше нуля.",
+  "Set a positive max_tokens value before sending.": "Перед отправкой задайте положительное значение max_tokens."
 }

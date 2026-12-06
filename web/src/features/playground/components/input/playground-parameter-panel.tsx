@@ -101,8 +101,43 @@ function PlaygroundParameterContent({
         compact ? 'px-4 pb-4' : 'p-1'
       )}
     >
+      <div className='border-border/70 bg-background/60 grid gap-2 rounded-lg border p-3'>
+        <div className='flex items-start justify-between gap-3'>
+          <div className='min-w-0 space-y-1'>
+            <label
+              className='text-sm leading-5 font-medium'
+              htmlFor='playground-restricted-text-mode'
+            >
+              {t('Restricted text mode')}
+            </label>
+            <p className='text-muted-foreground text-xs leading-4'>
+              {t(
+                'Use a limited text parameter set for managed budget channels.'
+              )}
+            </p>
+          </div>
+          <Switch
+            aria-label={t('Enable restricted text mode')}
+            checked={config.restrictedTextMode}
+            disabled={disabled}
+            id='playground-restricted-text-mode'
+            onCheckedChange={(checked) =>
+              onConfigChange('restrictedTextMode', checked)
+            }
+            size='sm'
+          />
+        </div>
+        {config.restrictedTextMode && (
+          <p className='text-muted-foreground text-xs leading-4'>
+            {t('Only max_tokens is sent, and it must be greater than zero.')}
+          </p>
+        )}
+      </div>
+
       {PLAYGROUND_PARAMETER_CONTROLS.map((control) => {
-        const enabled = parameterEnabled[control.key]
+        const enabled = config.restrictedTextMode
+          ? control.key === 'max_tokens'
+          : parameterEnabled[control.key]
         const value = config[control.key]
         const controlId = `playground-${control.key}`
 
@@ -140,7 +175,7 @@ function PlaygroundParameterContent({
                   parameter: t(control.labelKey),
                 })}
                 checked={enabled}
-                disabled={disabled}
+                disabled={disabled || config.restrictedTextMode}
                 onCheckedChange={(checked) =>
                   onParameterEnabledChange(control.key, checked)
                 }
@@ -198,9 +233,11 @@ function PlaygroundParameterContent({
 export function PlaygroundParameterPanel(props: PlaygroundParameterPanelProps) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
-  const activeCount = PLAYGROUND_PARAMETER_CONTROLS.filter(
-    (control) => props.parameterEnabled[control.key]
-  ).length
+  const activeCount = props.config.restrictedTextMode
+    ? 1
+    : PLAYGROUND_PARAMETER_CONTROLS.filter(
+        (control) => props.parameterEnabled[control.key]
+      ).length
 
   const trigger = (
     <PromptInputButton

@@ -44,6 +44,13 @@ export function buildChatCompletionPayload(
     stream: config.stream,
   }
 
+  if (config.restrictedTextMode) {
+    if (config.max_tokens > 0) {
+      payload.max_tokens = config.max_tokens
+    }
+    return payload
+  }
+
   if (parameterEnabled.temperature) {
     payload.temperature = config.temperature
   }
