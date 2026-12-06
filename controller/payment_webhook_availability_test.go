@@ -3,7 +3,11 @@ package controller
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +19,8 @@ import (
 	"time"
 
 	"github.com/Calcium-Ion/go-epay/epay"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -338,6 +344,132 @@ func TestStripeWebhookSensitiveLogs(t *testing.T) {
 				assert.NotContains(t, logs.String(), secret)
 			}
 		})
+	}
+}
+
+func TestPaymentWebhookSensitiveLogsOmitPayloads(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+	oldCreemAPIKey, oldCreemProducts, oldCreemSecret, oldCreemTestMode := setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret, setting.CreemTestMode
+	oldWaffoEnabled, oldWaffoSandbox := setting.WaffoEnabled, setting.WaffoSandbox
+	oldWaffoAPIKey, oldWaffoPrivateKey, oldWaffoPublicKey := setting.WaffoSandboxApiKey, setting.WaffoSandboxPrivateKey, setting.WaffoSandboxPublicCert
+	oldWriter, oldErrorWriter := gin.DefaultWriter, gin.DefaultErrorWriter
+	t.Cleanup(func() {
+		setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret, setting.CreemTestMode = oldCreemAPIKey, oldCreemProducts, oldCreemSecret, oldCreemTestMode
+		setting.WaffoEnabled, setting.WaffoSandbox = oldWaffoEnabled, oldWaffoSandbox
+		setting.WaffoSandboxApiKey, setting.WaffoSandboxPrivateKey, setting.WaffoSandboxPublicCert = oldWaffoAPIKey, oldWaffoPrivateKey, oldWaffoPublicKey
+		gin.DefaultWriter, gin.DefaultErrorWriter = oldWriter, oldErrorWriter
+	})
+
+	const payloadMarker = "private-synthetic@example.invalid"
+	const signatureMarker = "synthetic-invalid-signature"
+	const creemSecret = "synthetic-creem-webhook-secret"
+	setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret = "synthetic-api-key", `[{"productId":"synthetic-product"}]`, creemSecret
+	setting.CreemTestMode = false
+
+	t.Run("Creem", func(t *testing.T) {
+		var logs bytes.Buffer
+		gin.DefaultWriter, gin.DefaultErrorWriter = &logs, &logs
+		router := gin.New()
+		router.POST("/webhook", CreemWebhook)
+		request := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(`{"customer_email":"`+payloadMarker+`"}`))
+		request.Header.Set(CreemSignatureHeader, signatureMarker)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+
+		require.Equal(t, http.StatusUnauthorized, response.Code)
+		assert.Contains(t, logs.String(), "body_bytes=")
+		for _, sensitive := range []string{payloadMarker, signatureMarker, creemSecret} {
+			assert.NotContains(t, logs.String(), sensitive)
+		}
+	})
+
+	t.Run("Waffo", func(t *testing.T) {
+		privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, err)
+		privateKeyDER, err := x509.MarshalPKCS8PrivateKey(privateKey)
+		require.NoError(t, err)
+		publicKeyDER, err := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
+		require.NoError(t, err)
+		setting.WaffoEnabled, setting.WaffoSandbox = true, true
+		setting.WaffoSandboxApiKey = "synthetic-waffo-api-key"
+		setting.WaffoSandboxPrivateKey = base64.StdEncoding.EncodeToString(privateKeyDER)
+		setting.WaffoSandboxPublicCert = base64.StdEncoding.EncodeToString(publicKeyDER)
+
+		var logs bytes.Buffer
+		gin.DefaultWriter, gin.DefaultErrorWriter = &logs, &logs
+		router := gin.New()
+		router.POST("/webhook", WaffoWebhook)
+		request := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(`{"customer_email":"`+payloadMarker+`"}`))
+		request.Header.Set("X-SIGNATURE", signatureMarker)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+
+		require.Equal(t, http.StatusBadRequest, response.Code)
+		assert.Contains(t, logs.String(), "body_bytes=")
+		for _, sensitive := range []string{payloadMarker, signatureMarker, setting.WaffoSandboxPrivateKey} {
+			assert.NotContains(t, logs.String(), sensitive)
+		}
+	})
+}
+
+func TestAnonymousPaymentWebhookBodyLimitRejectsBeforeHandler(t *testing.T) {
+	previousLimit, oldWriter, oldErrorWriter := constant.AnonymousRequestBodyLimitKB, gin.DefaultWriter, gin.DefaultErrorWriter
+	t.Cleanup(func() {
+		constant.AnonymousRequestBodyLimitKB = previousLimit
+		gin.DefaultWriter, gin.DefaultErrorWriter = oldWriter, oldErrorWriter
+	})
+	constant.AnonymousRequestBodyLimitKB = 1
+
+	var logs bytes.Buffer
+	gin.DefaultWriter, gin.DefaultErrorWriter = &logs, &logs
+	handlerCalled := false
+	router := gin.New()
+	router.POST("/api/stripe/webhook", middleware.AnonymousRequestBodyLimit(), func(c *gin.Context) {
+		handlerCalled = true
+		StripeWebhook(c)
+	})
+	const marker = "synthetic-webhook-body-marker"
+	request := httptest.NewRequest(http.MethodPost, "/api/stripe/webhook", strings.NewReader(marker+strings.Repeat("x", 1024)))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	assert.Equal(t, http.StatusRequestEntityTooLarge, response.Code)
+	assert.False(t, handlerCalled, "oversized payload must be rejected before the webhook handler")
+	assert.NotContains(t, logs.String(), marker)
+}
+
+func TestPublicPaymentWebhooksStayClosedWithoutConfiguration(t *testing.T) {
+	paymentSetting := operation_setting.GetPaymentSetting()
+	oldCompliance, oldTerms := paymentSetting.ComplianceConfirmed, paymentSetting.ComplianceTermsVersion
+	oldStripeAPI, oldStripeSecret, oldStripePrice := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
+	oldCreemAPI, oldCreemProducts, oldCreemSecret := setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret
+	oldWaffoEnabled, oldWaffoSandbox := setting.WaffoEnabled, setting.WaffoSandbox
+	oldWaffoAPI, oldWaffoPrivate, oldWaffoPublic := setting.WaffoApiKey, setting.WaffoPrivateKey, setting.WaffoPublicCert
+	oldWaffoSandboxAPI, oldWaffoSandboxPrivate, oldWaffoSandboxPublic := setting.WaffoSandboxApiKey, setting.WaffoSandboxPrivateKey, setting.WaffoSandboxPublicCert
+	t.Cleanup(func() {
+		paymentSetting.ComplianceConfirmed, paymentSetting.ComplianceTermsVersion = oldCompliance, oldTerms
+		setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = oldStripeAPI, oldStripeSecret, oldStripePrice
+		setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret = oldCreemAPI, oldCreemProducts, oldCreemSecret
+		setting.WaffoEnabled, setting.WaffoSandbox = oldWaffoEnabled, oldWaffoSandbox
+		setting.WaffoApiKey, setting.WaffoPrivateKey, setting.WaffoPublicCert = oldWaffoAPI, oldWaffoPrivate, oldWaffoPublic
+		setting.WaffoSandboxApiKey, setting.WaffoSandboxPrivateKey, setting.WaffoSandboxPublicCert = oldWaffoSandboxAPI, oldWaffoSandboxPrivate, oldWaffoSandboxPublic
+	})
+	paymentSetting.ComplianceConfirmed, paymentSetting.ComplianceTermsVersion = false, ""
+	setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = "", "", ""
+	setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret = "", "", ""
+	setting.WaffoEnabled, setting.WaffoSandbox = false, false
+	setting.WaffoApiKey, setting.WaffoPrivateKey, setting.WaffoPublicCert = "", "", ""
+	setting.WaffoSandboxApiKey, setting.WaffoSandboxPrivateKey, setting.WaffoSandboxPublicCert = "", "", ""
+
+	router := gin.New()
+	router.POST("/api/stripe/webhook", middleware.AnonymousRequestBodyLimit(), StripeWebhook)
+	router.POST("/api/creem/webhook", middleware.AnonymousRequestBodyLimit(), CreemWebhook)
+	router.POST("/api/waffo/webhook", middleware.AnonymousRequestBodyLimit(), WaffoWebhook)
+	for _, path := range []string{"/api/stripe/webhook", "/api/creem/webhook", "/api/waffo/webhook"} {
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"synthetic":"payload"}`))
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		assert.Equal(t, http.StatusForbidden, response.Code, path)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -196,4 +198,52 @@ func TestModelRateLimitCountsConfiguredGroupsSeparately(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestModelRequestRateLimitRedisUsesPlaygroundSelectedGroup(t *testing.T) {
+	address := os.Getenv("V1_TEST_REDIS_ADDR")
+	if address == "" {
+		t.Skip("V1_TEST_REDIS_ADDR must point to an isolated real Redis instance")
+	}
+	require.NoError(t, i18n.Init())
+	previousEnabled, previousMinutes := setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes
+	previousTotal, previousSuccess := setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount
+	previousGroups, previousRedisEnabled, previousRedisClient := setting.ModelRequestRateLimitGroup, common.RedisEnabled, common.RDB
+	client := redis.NewClient(&redis.Options{Addr: address, MaxRetries: 0})
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.Ping(context.Background()).Err())
+	common.RedisEnabled, common.RDB = true, client
+	setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = true, 1
+	setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = 0, 100
+	setting.ModelRequestRateLimitGroup = map[string][2]int{"default": {0, 1}, "vip": {0, 2}}
+	t.Cleanup(func() {
+		setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = previousEnabled, previousMinutes
+		setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = previousTotal, previousSuccess
+		setting.ModelRequestRateLimitGroup, common.RedisEnabled, common.RDB = previousGroups, previousRedisEnabled, previousRedisClient
+		_ = client.Close()
+	})
+
+	var dispatched atomic.Int32
+	userID := int(time.Now().UnixNano()) + int(modelRateLimitTestUsers.Add(1))
+	router := gin.New()
+	router.GET("/:group", func(c *gin.Context) {
+		c.Set("id", userID)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyTokenGroup, c.Param("group"))
+	}, ModelRequestRateLimit(), func(c *gin.Context) {
+		dispatched.Add(1)
+		c.Status(http.StatusOK)
+	})
+
+	assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/default", "127.0.0.1:1000").Code)
+	assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/default", "127.0.0.1:1000").Code)
+	assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/vip", "127.0.0.1:1000").Code)
+	assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/vip", "127.0.0.1:1000").Code, "VIP must use its own two-success policy, not the user's one-success default policy")
+	assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/vip", "127.0.0.1:1000").Code)
+	assert.EqualValues(t, 3, dispatched.Load(), "rate-limited requests must be rejected before downstream dispatch")
+
+	require.NoError(t, client.Close())
+	failure := performRateLimitRequest(router, "/vip", "127.0.0.1:1000")
+	assert.Equal(t, http.StatusInternalServerError, failure.Code, "Redis errors must fail closed")
+	assert.EqualValues(t, 3, dispatched.Load())
 }
