@@ -521,6 +521,62 @@ func TestManageUserQuotaMiddlewareKeepsOneOperationPerRequest(t *testing.T) {
 	assert.Equal(t, 1100, operator.Quota)
 }
 
+func TestUserManagementResponsesDoNotExposeLegacyAccessTokens(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	rootAccessToken := "synthetic-root-access-token-never-return"
+	root := model.User{
+		Id: 9999, Username: "root-token-audit", Password: "root-password-hash",
+		Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1,
+		AffCode: "root-token-audit-aff", AccessToken: &rootAccessToken,
+	}
+	require.NoError(t, db.Create(&root).Error)
+	userAccessToken := "synthetic-user-access-token-never-return"
+	user := model.User{
+		Username: "ordinary-token-audit", Password: "user-password-hash",
+		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1,
+		Group: "default", AffCode: "ordinary-token-audit-aff", AccessToken: &userAccessToken,
+	}
+	require.NoError(t, db.Create(&user).Error)
+	rootSession, err := service.CreateLoginSession(root.Id, "password", "127.0.0.1", "access-token-audit-test")
+	require.NoError(t, err)
+	userSession, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "access-token-audit-test")
+	require.NoError(t, err)
+
+	router := gin.New()
+	router.Use(middleware.RequestId(), middleware.AccessTokenAudit())
+	admin := router.Group("/api/user", middleware.AdminAuth())
+	admin.GET("/", GetAllUsers)
+	admin.GET("/search", SearchUsers)
+	admin.GET("/:id", GetUser)
+	request := func(path, sessionToken string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Header.Set("Authorization", "Bearer "+sessionToken)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+
+	for _, path := range []string{"/api/user/?page=1", "/api/user/search?keyword=ordinary-token-audit", fmt.Sprintf("/api/user/%d", root.Id)} {
+		response := request(path, rootSession.AccessToken)
+		assert.Equal(t, http.StatusOK, response.Code, path+": "+response.Body.String())
+		assert.NotContains(t, response.Body.String(), rootAccessToken)
+		assert.NotContains(t, response.Body.String(), userAccessToken)
+	}
+	for _, path := range []string{"/api/user/?page=1", "/api/user/search?keyword=ordinary-token-audit", fmt.Sprintf("/api/user/%d", root.Id)} {
+		response := request(path, userSession.AccessToken)
+		assert.Equal(t, http.StatusForbidden, response.Code, path)
+		assert.NotContains(t, response.Body.String(), rootAccessToken)
+		assert.NotContains(t, response.Body.String(), userAccessToken)
+	}
+
+	var auditRecords []model.AuditLog
+	require.NoError(t, db.Find(&auditRecords).Error)
+	serializedAudit, err := common.Marshal(auditRecords)
+	require.NoError(t, err)
+	assert.NotContains(t, string(serializedAudit), rootAccessToken)
+	assert.NotContains(t, string(serializedAudit), userAccessToken)
+}
+
 func TestManageUserQuotaConcurrentSnapshots(t *testing.T) {
 	db := setupManageUserTestDB(t)
 	user := model.User{Username: "concurrent-quota", Quota: 1000}

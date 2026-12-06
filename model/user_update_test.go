@@ -1,13 +1,18 @@
 package model
 
 import (
+	"context"
 	"errors"
+	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/go-redis/redis/v8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -89,6 +94,89 @@ func TestUserUpdateDoesNotOverwriteConcurrentAccountingOrTokenChanges(t *testing
 	assert.Equal(t, 300, got.AffQuota)
 	assert.Equal(t, 1700, got.AffHistoryQuota)
 	assert.Equal(t, "rotated-token", got.GetAccessToken())
+}
+
+func TestRedisQuotaCachePreservesAtomicDebitAgainstStaleUserUpdate(t *testing.T) {
+	address := os.Getenv("V1_TEST_REDIS_ADDR")
+	if address == "" {
+		t.Skip("V1_TEST_REDIS_ADDR must point to an isolated real Redis instance")
+	}
+	setupUserUpdateTestState(t)
+	previousRedisEnabled, previousRedisClient := common.RedisEnabled, common.RDB
+	client := redis.NewClient(&redis.Options{Addr: address, MaxRetries: 0})
+	require.NoError(t, client.Ping(context.Background()).Err())
+	common.RDB, common.RedisEnabled = client, true
+	t.Cleanup(func() {
+		_ = client.Close()
+		common.RDB, common.RedisEnabled = previousRedisClient, previousRedisEnabled
+	})
+
+	user := User{
+		Username: "redis-quota-race-user", Password: "password",
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
+		Quota: 1000, AffCode: "redis-quota-race-user-aff",
+	}
+	require.NoError(t, DB.Create(&user).Error)
+	require.NoError(t, populateUserCache(user))
+	staleUser, err := GetUserById(user.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, 1000, staleUser.Quota)
+
+	reserved, err := TryReserveUserQuota(user.Id, 400)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	staleUser.Email = "updated@example.invalid"
+	require.NoError(t, staleUser.Update(false))
+
+	cached, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 600, cached.Quota, "the stale profile write must preserve the real Redis quota debit")
+	assert.Equal(t, "updated@example.invalid", cached.Email)
+	assert.Equal(t, 600, getUserQuotaFromDB(t, user.Id))
+
+	concurrentUser := User{
+		Username: "redis-quota-concurrent-user", Password: "password",
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
+		Quota: 1000, AffCode: "redis-quota-concurrent-aff",
+	}
+	require.NoError(t, DB.Create(&concurrentUser).Error)
+	require.NoError(t, populateUserCache(concurrentUser))
+	var start sync.WaitGroup
+	var workers sync.WaitGroup
+	var reservedCount atomic.Int32
+	start.Add(1)
+	for range 20 {
+		workers.Go(func() {
+			start.Wait()
+			result, reserveErr := cacheTryReserveUserQuota(concurrentUser.Id, 100)
+			if reserveErr != nil {
+				t.Errorf("reserve quota in Redis: %v", reserveErr)
+				return
+			}
+			if result == cacheQuotaOK {
+				reservedCount.Add(1)
+				return
+			}
+			if result != cacheQuotaInsufficient {
+				t.Errorf("unexpected concurrent Redis reservation result: %d", result)
+			}
+		})
+	}
+	start.Done()
+	workers.Wait()
+	assert.EqualValues(t, 10, reservedCount.Load(), "real Redis must atomically admit exactly the available quota")
+	concurrentCached, err := GetUserCache(concurrentUser.Id)
+	require.NoError(t, err)
+	assert.Zero(t, concurrentCached.Quota, "concurrent reservations must not overdraw the Redis cache")
+
+	require.NoError(t, client.Close())
+	reserved, err = TryReserveUserQuota(user.Id, 500)
+	require.NoError(t, err)
+	assert.True(t, reserved, "a Redis outage must fall back to the database conditional reserve")
+	reserved, err = TryReserveUserQuota(user.Id, 101)
+	require.NoError(t, err)
+	assert.False(t, reserved, "database fallback must still reject a reserve above the remaining quota")
+	assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
 }
 
 func TestUsageAccountingSupportsSignedDirectAndBatchDeltas(t *testing.T) {
