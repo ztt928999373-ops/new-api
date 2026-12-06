@@ -92,6 +92,15 @@ export const PLAYGROUND_PARAMETER_CONTROLS = [
 export const PLAYGROUND_PARAMETER_PANEL_SCROLL_CLASS =
   'max-h-[min(28rem,calc(100vh-10rem))] overflow-y-auto pr-1'
 
+export function isValidRestrictedTextModeConfig(
+  config: Pick<PlaygroundConfig, 'restrictedTextMode' | 'max_tokens'>
+): boolean {
+  return (
+    !config.restrictedTextMode ||
+    (Number.isInteger(config.max_tokens) && config.max_tokens > 0)
+  )
+}
+
 export function normalizeParameterNumberValue(
   key: PlaygroundParameterKey,
   value: string | number

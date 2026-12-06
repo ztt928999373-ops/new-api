@@ -7533,5 +7533,6 @@
   "Use a limited text parameter set for managed budget channels.": "Sử dụng bộ tham số văn bản giới hạn cho các kênh ngân sách được quản lý.",
   "Enable restricted text mode": "Bật chế độ văn bản giới hạn",
   "Only max_tokens is sent, and it must be greater than zero.": "Chỉ gửi max_tokens và giá trị này phải lớn hơn không.",
-  "Set a positive max_tokens value before sending.": "Hãy đặt max_tokens lớn hơn không trước khi gửi."
+  "Set a positive max_tokens value before sending.": "Hãy đặt max_tokens lớn hơn không trước khi gửi.",
+  "Set a positive integer max_tokens value before sending.": "Hãy đặt max_tokens là số nguyên lớn hơn không trước khi gửi."
 }

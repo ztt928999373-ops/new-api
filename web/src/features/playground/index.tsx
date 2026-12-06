@@ -56,6 +56,7 @@ export function Playground() {
     applyEdit,
     handleDeleteMessage,
   } = usePlaygroundConversation({
+    config,
     messages,
     updateMessages,
     sendChat,

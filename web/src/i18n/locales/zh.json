@@ -7533,5 +7533,6 @@
   "Use a limited text parameter set for managed budget channels.": "为受管预算渠道使用受限的文本参数集合。",
   "Enable restricted text mode": "启用受限文本模式",
   "Only max_tokens is sent, and it must be greater than zero.": "仅发送 max_tokens，且必须大于零。",
-  "Set a positive max_tokens value before sending.": "发送前请设置大于零的 max_tokens。"
+  "Set a positive max_tokens value before sending.": "发送前请设置大于零的 max_tokens。",
+  "Set a positive integer max_tokens value before sending.": "发送前请设置大于零的整数 max_tokens。"
 }

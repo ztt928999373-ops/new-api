@@ -18,7 +18,6 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
 
 import {
   PromptInput,
@@ -89,10 +88,6 @@ export function PlaygroundInput({
     const submittableText = getSubmittableInputText(message, disabled)
 
     if (!submittableText) return
-    if (config.restrictedTextMode && config.max_tokens <= 0) {
-      toast.error(t('Set a positive max_tokens value before sending.'))
-      return
-    }
     onSubmit(submittableText)
     setText('')
   }

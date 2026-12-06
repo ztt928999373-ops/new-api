@@ -7533,5 +7533,6 @@
   "Use a limited text parameter set for managed budget channels.": "Use a limited text parameter set for managed budget channels.",
   "Enable restricted text mode": "Enable restricted text mode",
   "Only max_tokens is sent, and it must be greater than zero.": "Only max_tokens is sent, and it must be greater than zero.",
-  "Set a positive max_tokens value before sending.": "Set a positive max_tokens value before sending."
+  "Set a positive max_tokens value before sending.": "Set a positive max_tokens value before sending.",
+  "Set a positive integer max_tokens value before sending.": "Set a positive integer max_tokens value before sending."
 }

@@ -18,6 +18,7 @@ import { describe, expect, test } from 'vitest'
 
 import { DEFAULT_CONFIG } from '../../../constants'
 import type { Message, ParameterEnabled } from '../../../types'
+import { isValidRestrictedTextModeConfig } from '../../parameters/playground-parameters'
 import { buildChatCompletionPayload } from '../payload-builder'
 
 const messages: Message[] = [
@@ -36,6 +37,35 @@ const allParametersEnabled: ParameterEnabled = {
   presence_penalty: true,
   seed: true,
 }
+
+describe('restricted text mode validation', () => {
+  test('requires a positive integer output limit only when enabled', () => {
+    expect(
+      isValidRestrictedTextModeConfig({
+        restrictedTextMode: true,
+        max_tokens: 1,
+      })
+    ).toBe(true)
+    expect(
+      isValidRestrictedTextModeConfig({
+        restrictedTextMode: true,
+        max_tokens: 1.5,
+      })
+    ).toBe(false)
+    expect(
+      isValidRestrictedTextModeConfig({
+        restrictedTextMode: true,
+        max_tokens: 0,
+      })
+    ).toBe(false)
+    expect(
+      isValidRestrictedTextModeConfig({
+        restrictedTextMode: false,
+        max_tokens: 0,
+      })
+    ).toBe(true)
+  })
+})
 
 describe('buildChatCompletionPayload', () => {
   test('sends only max_tokens in restricted text mode', () => {

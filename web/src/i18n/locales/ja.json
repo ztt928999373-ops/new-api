@@ -7533,5 +7533,6 @@
   "Use a limited text parameter set for managed budget channels.": "管理対象の予算チャネルでは、制限付きのテキストパラメータを使用します。",
   "Enable restricted text mode": "制限付きテキストモードを有効にする",
   "Only max_tokens is sent, and it must be greater than zero.": "送信されるのは max_tokens のみで、0 より大きい値が必要です。",
-  "Set a positive max_tokens value before sending.": "送信前に 0 より大きい max_tokens を設定してください。"
+  "Set a positive max_tokens value before sending.": "送信前に 0 より大きい max_tokens を設定してください。",
+  "Set a positive integer max_tokens value before sending.": "送信前に 0 より大きい整数の max_tokens を設定してください。"
 }
