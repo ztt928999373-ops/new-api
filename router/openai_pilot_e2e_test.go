@@ -975,7 +975,14 @@ func TestClosedCustomerLoop(t *testing.T) {
 	success := invoke(0)
 	require.Equal(t, 200, success.Code)
 	require.Contains(t, success.Body.String(), "hello")
-	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		var settledUser model.User
+		var settledToken model.Token
+		if model.DB.First(&settledUser, customers[0].user.Id).Error != nil || model.DB.First(&settledToken, customers[0].tokenID).Error != nil {
+			return false
+		}
+		return settledUser.Quota == 999000 && settledUser.UsedQuota == 1000 && settledToken.RemainQuota == 999000
+	}, 5*time.Second, time.Millisecond, "wait for asynchronous settlement before checking the wallet and API key")
 	var after model.User
 	require.NoError(t, model.DB.First(&after, customers[0].user.Id).Error)
 	require.Equal(t, 999000, after.Quota)
