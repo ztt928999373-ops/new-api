@@ -1098,9 +1098,13 @@ func TestClosedCustomerLoop(t *testing.T) {
 	var firstPlaygroundReservation model.UpstreamCostReservation
 	require.NoError(t, model.DB.Where("channel_id = ?", channel.Id).First(&firstPlaygroundReservation).Error)
 	require.Equal(t, "ceiling_charged", firstPlaygroundReservation.State)
+	// The authenticated user's default group is "default", but Playground may
+	// select another authorized group. Give that selection its own channel
+	// ability and distinct rate policy so the actual middleware ordering is covered.
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "vip", Model: "qwen3.7-flash-2026-07-15", ChannelId: channel.Id, Enabled: true}).Error)
 	setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = true, 1
-	setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = 0, 1
-	setting.ModelRequestRateLimitGroup = map[string][2]int{"default": {0, 1}}
+	setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = 0, 100
+	setting.ModelRequestRateLimitGroup = map[string][2]int{"default": {0, 3}, "vip": {0, 1}}
 	seedLimitedPlayground := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundBody))
 	seedLimitedPlayground.Header.Set("Content-Type", "application/json")
 	seedLimitedPlayground.Header.Set("Authorization", "Bearer "+customers[0].access)
@@ -1112,6 +1116,47 @@ func TestClosedCustomerLoop(t *testing.T) {
 	require.NoError(t, model.DB.First(&secondPlaygroundBudget, "channel_id = ?", channel.Id).Error)
 	require.EqualValues(t, 20, secondPlaygroundBudget.ChargedMicros)
 	require.EqualValues(t, 2, budgetCalls.Load())
+	playgroundVIPBody := strings.Replace(playgroundBody, `"model":`, `"group":"vip","model":`, 1)
+	beforeVIPRequests := budgetCalls.Load()
+	vipRequest := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundVIPBody))
+	vipRequest.Header.Set("Content-Type", "application/json")
+	vipRequest.Header.Set("Authorization", "Bearer "+customers[0].access)
+	vipResponse := httptest.NewRecorder()
+	send(vipResponse, vipRequest)
+	require.Equal(t, http.StatusOK, vipResponse.Code, vipResponse.Body.String())
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	limitedVIP := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundVIPBody))
+	limitedVIP.Header.Set("Content-Type", "application/json")
+	limitedVIP.Header.Set("Authorization", "Bearer "+customers[0].access)
+	limitedVIPResponse := httptest.NewRecorder()
+	send(limitedVIPResponse, limitedVIP)
+	require.Equal(t, http.StatusTooManyRequests, limitedVIPResponse.Code)
+	require.Equal(t, beforeVIPRequests+1, budgetCalls.Load(), "selected VIP group limit rejects before Mock upstream dispatch")
+	unauthorizedGroup := strings.Replace(playgroundBody, `"model":`, `"group":"not-authorized","model":`, 1)
+	beforeUnauthorizedGroup := budgetCalls.Load()
+	unauthorizedRequest := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(unauthorizedGroup))
+	unauthorizedRequest.Header.Set("Content-Type", "application/json")
+	unauthorizedRequest.Header.Set("Authorization", "Bearer "+customers[0].access)
+	unauthorizedResponse := httptest.NewRecorder()
+	send(unauthorizedResponse, unauthorizedRequest)
+	require.Equal(t, http.StatusForbidden, unauthorizedResponse.Code)
+	require.Equal(t, beforeUnauthorizedGroup, budgetCalls.Load(), "unauthorized group rejects before Mock upstream dispatch")
+	// The ordinary API key continues to use its token's default group policy.
+	for range 2 {
+		defaultAPIRequest := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(playgroundBody))
+		defaultAPIRequest.Header.Set("Content-Type", "application/json")
+		defaultAPIRequest.Header.Set("Authorization", "Bearer "+customers[0].key)
+		defaultAPIResponse := httptest.NewRecorder()
+		send(defaultAPIResponse, defaultAPIRequest)
+		require.Equal(t, http.StatusOK, defaultAPIResponse.Code, defaultAPIResponse.Body.String())
+	}
+	limitedDefaultAPI := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(playgroundBody))
+	limitedDefaultAPI.Header.Set("Content-Type", "application/json")
+	limitedDefaultAPI.Header.Set("Authorization", "Bearer "+customers[0].key)
+	limitedDefaultAPIResponse := httptest.NewRecorder()
+	send(limitedDefaultAPIResponse, limitedDefaultAPI)
+	require.Equal(t, http.StatusTooManyRequests, limitedDefaultAPIResponse.Code)
+	require.Equal(t, beforeUnauthorizedGroup+2, budgetCalls.Load(), "default API key policy remains separate from the selected Playground VIP policy")
 	beforeLimitedPlayground := budgetCalls.Load()
 	limitedBody := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundBody))
 	limitedBody.Header.Set("Content-Type", "application/json")
@@ -1126,6 +1171,8 @@ func TestClosedCustomerLoop(t *testing.T) {
 	budgetBeforeDenial.LimitMicros = budgetBeforeDenial.ChargedMicros
 	require.NoError(t, model.ConfigureUpstreamBudget(context.Background(), model.DB, budgetBeforeDenial, budgetBeforeDenial.Revision))
 	beforeBudgetDenied := budgetCalls.Load()
+	var userBeforeBudgetDenied model.User
+	require.NoError(t, model.DB.First(&userBeforeBudgetDenied, customers[0].user.Id).Error)
 	deniedPlayground := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundBody))
 	deniedPlayground.Header.Set("Content-Type", "application/json")
 	deniedPlayground.Header.Set("Authorization", "Bearer "+customers[0].access)
@@ -1136,7 +1183,7 @@ func TestClosedCustomerLoop(t *testing.T) {
 	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
 	var afterBudgetDenied model.User
 	require.NoError(t, model.DB.First(&afterBudgetDenied, customers[0].user.Id).Error)
-	require.Equal(t, afterPlayground.Quota-1000, afterBudgetDenied.Quota, "denied Playground pre-consumption is refunded")
+	require.Equal(t, userBeforeBudgetDenied.Quota, afterBudgetDenied.Quota, "denied Playground pre-consumption is refunded")
 	budgetBeforeDenial.LimitMicros = 100
 	require.NoError(t, model.ConfigureUpstreamBudget(context.Background(), model.DB, budgetBeforeDenial, budgetBeforeDenial.Revision+1))
 	require.NoError(t, store.SetStatus(context.Background(), credentials.Principal{TenantID: "default", UserID: "synthetic-admin", PlatformOperator: true}, head.ID, head.Revision, "revoked"))
