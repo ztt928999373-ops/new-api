@@ -7528,5 +7528,11 @@
   "Mock or upstream authentication succeeded; model not verified.": "Mock or upstream authentication succeeded; model not verified.",
   "Legacy edit, key viewing, copying and channel probes are unsupported for managed channels. Use credential operations here.": "Legacy edit, key viewing, copying and channel probes are unsupported for managed channels. Use credential operations here.",
   "Prepare secure Bailian channel": "Chuẩn bị kênh Bailian bảo mật",
-  "Bailian Beijing pilot. Channel remains disabled; no real API calls are authorized.": "Thử nghiệm Bailian tại Bắc Kinh. Kênh vẫn bị tắt; chưa cho phép gọi API thực tế."
+  "Bailian Beijing pilot. Channel remains disabled; no real API calls are authorized.": "Thử nghiệm Bailian tại Bắc Kinh. Kênh vẫn bị tắt; chưa cho phép gọi API thực tế.",
+  "Restricted text mode": "Chế độ văn bản giới hạn",
+  "Use a limited text parameter set for managed budget channels.": "Sử dụng bộ tham số văn bản giới hạn cho các kênh ngân sách được quản lý.",
+  "Enable restricted text mode": "Bật chế độ văn bản giới hạn",
+  "Only max_tokens is sent, and it must be greater than zero.": "Chỉ gửi max_tokens và giá trị này phải lớn hơn không.",
+  "Set a positive max_tokens value before sending.": "Hãy đặt max_tokens lớn hơn không trước khi gửi.",
+  "Set a positive integer max_tokens value before sending.": "Hãy đặt max_tokens là số nguyên lớn hơn không trước khi gửi."
 }

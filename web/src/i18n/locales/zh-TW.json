@@ -7528,5 +7528,11 @@
   "Mock or upstream authentication succeeded; model not verified.": "Mock 或上游认证成功；尚未验证模型。",
   "Legacy edit, key viewing, copying and channel probes are unsupported for managed channels. Use credential operations here.": "受控渠道不支持旧编辑、查看密钥、复制或渠道探测，请在此管理凭据。",
   "Prepare secure Bailian channel": "準備安全百煉渠道",
-  "Bailian Beijing pilot. Channel remains disabled; no real API calls are authorized.": "百煉北京試點。渠道保持停用，尚未授權真實 API 呼叫。"
+  "Bailian Beijing pilot. Channel remains disabled; no real API calls are authorized.": "百煉北京試點。渠道保持停用，尚未授權真實 API 呼叫。",
+  "Restricted text mode": "受限文字模式",
+  "Use a limited text parameter set for managed budget channels.": "為受管預算渠道使用受限的文字參數集合。",
+  "Enable restricted text mode": "啟用受限文字模式",
+  "Only max_tokens is sent, and it must be greater than zero.": "僅傳送 max_tokens，且必須大於零。",
+  "Set a positive max_tokens value before sending.": "傳送前請設定大於零的 max_tokens。",
+  "Set a positive integer max_tokens value before sending.": "傳送前請設定大於零的整數 max_tokens。"
 }

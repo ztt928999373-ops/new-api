@@ -128,6 +128,7 @@ export interface PlaygroundConfig {
   presence_penalty: number
   seed: number | null
   stream: boolean
+  restrictedTextMode: boolean
 }
 
 export interface ParameterEnabled {

@@ -7528,5 +7528,11 @@
   "Mock or upstream authentication succeeded; model not verified.": "Mock or upstream authentication succeeded; model not verified.",
   "Legacy edit, key viewing, copying and channel probes are unsupported for managed channels. Use credential operations here.": "Legacy edit, key viewing, copying and channel probes are unsupported for managed channels. Use credential operations here.",
   "Prepare secure Bailian channel": "Préparer un canal Bailian sécurisé",
-  "Bailian Beijing pilot. Channel remains disabled; no real API calls are authorized.": "Pilote Bailian à Pékin. Le canal reste désactivé ; aucun appel API réel n’est autorisé."
+  "Bailian Beijing pilot. Channel remains disabled; no real API calls are authorized.": "Pilote Bailian à Pékin. Le canal reste désactivé ; aucun appel API réel n’est autorisé.",
+  "Restricted text mode": "Mode texte restreint",
+  "Use a limited text parameter set for managed budget channels.": "Utilisez un ensemble limité de paramètres texte pour les canaux à budget géré.",
+  "Enable restricted text mode": "Activer le mode texte restreint",
+  "Only max_tokens is sent, and it must be greater than zero.": "Seul max_tokens est envoyé et sa valeur doit être supérieure à zéro.",
+  "Set a positive max_tokens value before sending.": "Définissez une valeur max_tokens positive avant l’envoi.",
+  "Set a positive integer max_tokens value before sending.": "Définissez une valeur entière positive pour max_tokens avant l’envoi."
 }

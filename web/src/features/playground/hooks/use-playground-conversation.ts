@@ -17,16 +17,20 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useCallback, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import {
   appendUserMessagePair,
   applyMessageEdit,
   createRegeneratedMessages,
   removeMessageByKey,
+  isValidRestrictedTextModeConfig,
 } from '../lib'
-import type { Message } from '../types'
+import type { Message, PlaygroundConfig } from '../types'
 
 type UsePlaygroundConversationOptions = {
+  config: Pick<PlaygroundConfig, 'restrictedTextMode' | 'max_tokens'>
   messages: Message[]
   updateMessages: (
     updater: Message[] | ((prev: Message[]) => Message[])
@@ -35,32 +39,48 @@ type UsePlaygroundConversationOptions = {
 }
 
 export function usePlaygroundConversation({
+  config,
   messages,
   updateMessages,
   sendChat,
 }: UsePlaygroundConversationOptions) {
+  const { t } = useTranslation()
   const [editingMessageKey, setEditingMessageKey] = useState<string | null>(
     null
   )
 
   const handleSendMessage = useCallback(
     (text: string) => {
+      if (!isValidRestrictedTextModeConfig(config)) {
+        toast.error(
+          t('Set a positive integer max_tokens value before sending.')
+        )
+        return
+      }
+
       const nextMessages = appendUserMessagePair(messages, text)
       updateMessages(nextMessages)
       sendChat(nextMessages)
     },
-    [messages, updateMessages, sendChat]
+    [config, messages, updateMessages, sendChat, t]
   )
 
   const handleRegenerateMessage = useCallback(
     (message: Message) => {
+      if (!isValidRestrictedTextModeConfig(config)) {
+        toast.error(
+          t('Set a positive integer max_tokens value before sending.')
+        )
+        return
+      }
+
       const nextMessages = createRegeneratedMessages(messages, message.key)
       if (!nextMessages) return
 
       updateMessages(nextMessages)
       sendChat(nextMessages)
     },
-    [messages, updateMessages, sendChat]
+    [config, messages, updateMessages, sendChat, t]
   )
 
   const handleEditMessage = useCallback((message: Message) => {
@@ -76,6 +96,12 @@ export function usePlaygroundConversation({
   const applyEdit = useCallback(
     (newContent: string, shouldSubmit: boolean) => {
       if (!editingMessageKey) return
+      if (shouldSubmit && !isValidRestrictedTextModeConfig(config)) {
+        toast.error(
+          t('Set a positive integer max_tokens value before sending.')
+        )
+        return
+      }
 
       const editResult = applyMessageEdit(
         messages,
@@ -92,7 +118,7 @@ export function usePlaygroundConversation({
         sendChat(editResult.messages)
       }
     },
-    [editingMessageKey, messages, updateMessages, sendChat]
+    [config, editingMessageKey, messages, updateMessages, sendChat, t]
   )
 
   const handleDeleteMessage = useCallback(
