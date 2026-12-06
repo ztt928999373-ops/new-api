@@ -1074,6 +1074,22 @@ func TestClosedCustomerLoop(t *testing.T) {
 	var afterPlayground model.User
 	require.NoError(t, model.DB.First(&afterPlayground, customers[0].user.Id).Error)
 	require.Equal(t, after.Quota-1000, afterPlayground.Quota, "Playground request charges the wallet without requiring a client API key")
+	var playgroundLog map[string]any
+	require.Eventually(t, func() bool {
+		playgroundLogs := api("GET", fmt.Sprintf("/api/log/self?type=%d", model.LogTypeConsume), customers[0].access, nil)
+		items := playgroundLogs["data"].(map[string]any)["items"].([]any)
+		for _, raw := range items {
+			item := raw.(map[string]any)
+			if item["token_id"] == float64(0) && strings.Contains(item["other"].(string), "/pg/chat/completions") {
+				playgroundLog = item
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, time.Millisecond)
+	require.EqualValues(t, 1000, playgroundLog["quota"], "%#v", playgroundLog)
+	require.EqualValues(t, 11, playgroundLog["prompt_tokens"])
+	require.EqualValues(t, 3, playgroundLog["completion_tokens"])
 	var firstPlaygroundBudget model.UpstreamBudget
 	require.NoError(t, model.DB.First(&firstPlaygroundBudget, "channel_id = ?", channel.Id).Error)
 	require.EqualValues(t, 10, firstPlaygroundBudget.ChargedMicros)
