@@ -1171,7 +1171,7 @@ func TestClosedCustomerLoop(t *testing.T) {
 	limitedResponse := httptest.NewRecorder()
 	send(limitedResponse, limitedBody)
 	require.Equal(t, http.StatusTooManyRequests, limitedResponse.Code)
-	require.Equal(t, beforeLimitedPlayground, budgetCalls.Load(), "group total-rate limit denies before upstream dispatch")
+	require.Equal(t, beforeLimitedPlayground, budgetCalls.Load(), "group success-rate limit denies before upstream dispatch")
 	setting.ModelRequestRateLimitEnabled = false
 	budgetBeforeDenial := model.UpstreamBudget{}
 	require.NoError(t, model.DB.First(&budgetBeforeDenial, "channel_id = ?", channel.Id).Error)
