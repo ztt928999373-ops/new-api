@@ -32,6 +32,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/service/credentials"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
@@ -822,17 +823,21 @@ func TestClosedCustomerLoop(t *testing.T) {
 	t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLog })
 	setupRelayRouterTestDB(t)
 	require.NoError(t, i18n.Init())
-	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.Option{}, &model.UserSession{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.AuthFlow{}, &model.UserOAuthBinding{}, &model.UserAccessToken{}, &model.AuditLog{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.Option{}, &model.UserSession{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.AuthFlow{}, &model.UserOAuthBinding{}, &model.UserAccessToken{}, &model.AuditLog{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}, &model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
 	sessionSecret := common.SessionSecret
 	common.SessionSecret = "synthetic-c1-session-only"
 	t.Cleanup(func() { common.SessionSecret = sessionSecret })
 	register, passwordRegister, login, encrypted, email, turnstile := common.RegisterEnabled, common.PasswordRegisterEnabled, common.PasswordLoginEnabled, common.PasswordLoginEncryptionEnabled, common.EmailVerificationEnabled, common.TurnstileCheckEnabled
 	critical, global, memory, batch, consume := common.CriticalRateLimitEnable, common.GlobalApiRateLimitEnable, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled
 	bonus, retry, count, defaultToken := common.QuotaForNewUser, common.RetryTimes, constant.CountToken, constant.GenerateDefaultToken
+	rateEnabled, rateMinutes, rateTotal, rateSuccess := setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes, setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount
+	rateGroups := setting.ModelRequestRateLimitGroup
 	t.Cleanup(func() {
 		common.RegisterEnabled, common.PasswordRegisterEnabled, common.PasswordLoginEnabled, common.PasswordLoginEncryptionEnabled, common.EmailVerificationEnabled, common.TurnstileCheckEnabled = register, passwordRegister, login, encrypted, email, turnstile
 		common.CriticalRateLimitEnable, common.GlobalApiRateLimitEnable, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled = critical, global, memory, batch, consume
 		common.QuotaForNewUser, common.RetryTimes, constant.CountToken, constant.GenerateDefaultToken = bonus, retry, count, defaultToken
+		setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes, setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = rateEnabled, rateMinutes, rateTotal, rateSuccess
+		setting.ModelRequestRateLimitGroup = rateGroups
 		service.InitHttpClient()
 	})
 	common.RegisterEnabled, common.PasswordRegisterEnabled, common.PasswordLoginEnabled, common.PasswordLoginEncryptionEnabled = true, true, true, true
@@ -881,7 +886,22 @@ func TestClosedCustomerLoop(t *testing.T) {
 	engine.Use(middleware.RequestId())
 	SetApiRouter(engine)
 	SetRelayRouter(engine)
-	// This helper sends actual route requests; it never injects user identity.
+	// Exercise the assembled handlers over a real loopback HTTP server; each account receives its own login token.
+	localServer := httptest.NewServer(engine)
+	t.Cleanup(localServer.Close)
+	send := func(rec *httptest.ResponseRecorder, req *http.Request) {
+		localRequest, err := http.NewRequestWithContext(req.Context(), req.Method, localServer.URL+req.URL.RequestURI(), req.Body)
+		require.NoError(t, err)
+		localRequest.Header = req.Header.Clone()
+		response, err := localServer.Client().Do(localRequest)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		require.NoError(t, err)
+		rec.Code = response.StatusCode
+		_, err = rec.Body.Write(body)
+		require.NoError(t, err)
+	}
 	api := func(method, path, access string, body any) map[string]any {
 		raw, err := common.Marshal(body)
 		require.NoError(t, err)
@@ -891,7 +911,7 @@ func TestClosedCustomerLoop(t *testing.T) {
 			req.Header.Set("Authorization", "Bearer "+access)
 		}
 		rec := httptest.NewRecorder()
-		engine.ServeHTTP(rec, req)
+		send(rec, req)
 		require.Equal(t, 200, rec.Code, "path=%s", path)
 		var result map[string]any
 		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
@@ -944,7 +964,7 @@ func TestClosedCustomerLoop(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+customers[i].key)
 		rec := httptest.NewRecorder()
-		engine.ServeHTTP(rec, req)
+		send(rec, req)
 		return rec
 	}
 	require.GreaterOrEqual(t, invoke(0).Code, 400)
@@ -955,7 +975,14 @@ func TestClosedCustomerLoop(t *testing.T) {
 	success := invoke(0)
 	require.Equal(t, 200, success.Code)
 	require.Contains(t, success.Body.String(), "hello")
-	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		var settledUser model.User
+		var settledToken model.Token
+		if model.DB.First(&settledUser, customers[0].user.Id).Error != nil || model.DB.First(&settledToken, customers[0].tokenID).Error != nil {
+			return false
+		}
+		return settledUser.Quota == 999000 && settledUser.UsedQuota == 1000 && settledToken.RemainQuota == 999000
+	}, 5*time.Second, time.Millisecond, "wait for asynchronous settlement before checking the wallet and API key")
 	var after model.User
 	require.NoError(t, model.DB.First(&after, customers[0].user.Id).Error)
 	require.Equal(t, 999000, after.Quota)
@@ -987,10 +1014,196 @@ func TestClosedCustomerLoop(t *testing.T) {
 	other := api("GET", fmt.Sprintf("/api/log/self?type=%d&user_id=%d", model.LogTypeConsume, after.Id), customers[1].access, nil)
 	require.Equal(t, true, other["success"])
 	require.Empty(t, other["data"].(map[string]any)["items"])
+	other = api("GET", fmt.Sprintf("/api/log/self?type=%d&user_id=%d", model.LogTypeConsume, customers[1].user.Id), customers[0].access, nil)
+	require.Equal(t, true, other["success"])
+	for _, item := range other["data"].(map[string]any)["items"].([]any) {
+		require.EqualValues(t, customers[0].user.Id, item.(map[string]any)["user_id"], "self-log endpoint must scope records to the authenticated account")
+	}
+	for owner := range customers {
+		ownToken := api("GET", fmt.Sprintf("/api/token/%d", customers[owner].tokenID), customers[owner].access, nil)
+		require.Equal(t, true, ownToken["success"], "owner=%d can read own token", owner)
+		attacker := 1 - owner
+		crossToken := api("GET", fmt.Sprintf("/api/token/%d", customers[owner].tokenID), customers[attacker].access, nil)
+		require.Equal(t, false, crossToken["success"], "attacker=%d cannot read owner=%d token", attacker, owner)
+		beforeCrossMutation := model.Token{}
+		require.NoError(t, model.DB.First(&beforeCrossMutation, customers[owner].tokenID).Error)
+		beforeOwner := model.User{}
+		require.NoError(t, model.DB.First(&beforeOwner, customers[owner].user.Id).Error)
+		crossKey := api("POST", fmt.Sprintf("/api/token/%d/key", customers[owner].tokenID), customers[attacker].access, nil)
+		require.Equal(t, false, crossKey["success"])
+		crossUpdate := api("PUT", "/api/token/", customers[attacker].access, map[string]any{"id": customers[owner].tokenID, "name": "cross-account-attempt", "status": common.TokenStatusDisabled, "remain_quota": 1, "expired_time": -1})
+		require.Equal(t, false, crossUpdate["success"])
+		crossRevoke := api("DELETE", fmt.Sprintf("/api/token/%d", customers[owner].tokenID), customers[attacker].access, nil)
+		require.Equal(t, false, crossRevoke["success"])
+		afterCrossMutation := model.Token{}
+		require.NoError(t, model.DB.First(&afterCrossMutation, customers[owner].tokenID).Error)
+		require.Equal(t, beforeCrossMutation.Status, afterCrossMutation.Status)
+		require.Equal(t, beforeCrossMutation.Name, afterCrossMutation.Name)
+		require.Equal(t, beforeCrossMutation.RemainQuota, afterCrossMutation.RemainQuota)
+		afterOwner := model.User{}
+		require.NoError(t, model.DB.First(&afterOwner, customers[owner].user.Id).Error)
+		require.Equal(t, beforeOwner.Quota, afterOwner.Quota)
+		require.Equal(t, beforeOwner.UsedQuota, afterOwner.UsedQuota)
+	}
+	credentialRequest := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/credentials/channel/%d", channel.Id), nil)
+	credentialRequest.Header.Set("Authorization", "Bearer "+customers[0].access)
+	credentialResponse := httptest.NewRecorder()
+	send(credentialResponse, credentialRequest)
+	require.Equal(t, http.StatusForbidden, credentialResponse.Code, credentialResponse.Body.String())
+	require.NotContains(t, credentialResponse.Body.String(), "synthetic-c1-supplier")
+	require.NotContains(t, credentialResponse.Body.String(), `"key"`)
 	denied := api("POST", fmt.Sprintf("/api/token/%d/key", customers[0].tokenID), customers[1].access, nil)
 	require.Equal(t, false, denied["success"])
+	fail.Store(false)
+	budgetURL := "https://api.openai.com"
+	budgetChannel := model.Channel{}
+	var budgetCalls atomic.Int32
+	require.NoError(t, model.DB.First(&budgetChannel, channel.Id).Error)
+	require.NoError(t, model.DB.Model(&budgetChannel).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	policy := model.UpstreamBudget{ChannelID: channel.Id, Provider: "openai", Enabled: true, LimitMicros: 100, AttemptCeilingMicros: 10, Model: "qwen3.7-flash-2026-07-15", MaxRequestBytes: 4096, MaxOutputTokens: 16, ValidUntil: time.Now().Unix() + 3600, CeilingConfirmed: true, CostBasisHash: strings.Repeat("a", 64)}
+	require.NoError(t, model.ConfigureUpstreamBudget(context.Background(), model.DB, policy, 0))
+	require.NoError(t, model.DB.Model(&budgetChannel).Updates(map[string]any{"status": common.ChannelStatusEnabled, "base_url": budgetURL}).Error)
+	service.GetHttpClient().Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+		budgetCalls.Add(1)
+		require.Equal(t, "https://api.openai.com/v1/chat/completions", req.URL.String())
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"synthetic","model":"qwen3.7-flash-2026-07-15","choices":[{"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}}`))}, nil
+	})
+
+	playgroundBody := `{"model":"qwen3.7-flash-2026-07-15","messages":[{"role":"user","content":"synthetic playground request"}],"max_tokens":16}`
+	playground := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundBody))
+	playground.Header.Set("Content-Type", "application/json")
+	playground.Header.Set("Authorization", "Bearer "+customers[0].access)
+	playgroundResponse := httptest.NewRecorder()
+	send(playgroundResponse, playground)
+	require.Equal(t, http.StatusOK, playgroundResponse.Code, playgroundResponse.Body.String())
+	require.Contains(t, playgroundResponse.Body.String(), "hello")
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	var afterPlayground model.User
+	require.NoError(t, model.DB.First(&afterPlayground, customers[0].user.Id).Error)
+	require.Equal(t, after.Quota-1000, afterPlayground.Quota, "Playground request charges the wallet without requiring a client API key")
+	var playgroundLog map[string]any
+	require.Eventually(t, func() bool {
+		playgroundLogs := api("GET", fmt.Sprintf("/api/log/self?type=%d", model.LogTypeConsume), customers[0].access, nil)
+		items := playgroundLogs["data"].(map[string]any)["items"].([]any)
+		for _, raw := range items {
+			item := raw.(map[string]any)
+			if item["token_id"] == float64(0) && strings.Contains(item["other"].(string), "/pg/chat/completions") {
+				playgroundLog = item
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, time.Millisecond)
+	require.EqualValues(t, 1000, playgroundLog["quota"], "%#v", playgroundLog)
+	require.EqualValues(t, 11, playgroundLog["prompt_tokens"])
+	require.EqualValues(t, 3, playgroundLog["completion_tokens"])
+	var firstPlaygroundBudget model.UpstreamBudget
+	require.NoError(t, model.DB.First(&firstPlaygroundBudget, "channel_id = ?", channel.Id).Error)
+	require.EqualValues(t, 10, firstPlaygroundBudget.ChargedMicros)
+	require.Zero(t, firstPlaygroundBudget.HeldMicros)
+	require.EqualValues(t, 1, budgetCalls.Load())
+	var firstPlaygroundReservation model.UpstreamCostReservation
+	require.NoError(t, model.DB.Where("channel_id = ?", channel.Id).First(&firstPlaygroundReservation).Error)
+	require.Equal(t, "ceiling_charged", firstPlaygroundReservation.State)
+	// The authenticated user's default group is "default", but Playground may
+	// select another authorized group. Give that selection its own channel
+	// ability and distinct rate policy so the actual middleware ordering is covered.
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "vip", Model: "qwen3.7-flash-2026-07-15", ChannelId: channel.Id, Enabled: true}).Error)
+	setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = true, 1
+	setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = 0, 100
+	setting.ModelRequestRateLimitGroup = map[string][2]int{"default": {0, 3}, "vip": {0, 1}}
+	seedLimitedPlayground := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundBody))
+	seedLimitedPlayground.Header.Set("Content-Type", "application/json")
+	seedLimitedPlayground.Header.Set("Authorization", "Bearer "+customers[0].access)
+	seedLimitedResponse := httptest.NewRecorder()
+	send(seedLimitedResponse, seedLimitedPlayground)
+	require.Equal(t, http.StatusOK, seedLimitedResponse.Code, seedLimitedResponse.Body.String())
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	var secondPlaygroundBudget model.UpstreamBudget
+	require.NoError(t, model.DB.First(&secondPlaygroundBudget, "channel_id = ?", channel.Id).Error)
+	require.EqualValues(t, 20, secondPlaygroundBudget.ChargedMicros)
+	require.EqualValues(t, 2, budgetCalls.Load())
+	playgroundVIPBody := strings.Replace(playgroundBody, `"model":`, `"group":"vip","model":`, 1)
+	beforeVIPRequests := budgetCalls.Load()
+	vipRequest := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundVIPBody))
+	vipRequest.Header.Set("Content-Type", "application/json")
+	vipRequest.Header.Set("Authorization", "Bearer "+customers[0].access)
+	vipResponse := httptest.NewRecorder()
+	send(vipResponse, vipRequest)
+	require.Equal(t, http.StatusOK, vipResponse.Code, vipResponse.Body.String())
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	limitedVIP := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundVIPBody))
+	limitedVIP.Header.Set("Content-Type", "application/json")
+	limitedVIP.Header.Set("Authorization", "Bearer "+customers[0].access)
+	limitedVIPResponse := httptest.NewRecorder()
+	send(limitedVIPResponse, limitedVIP)
+	require.Equal(t, http.StatusTooManyRequests, limitedVIPResponse.Code)
+	require.Equal(t, beforeVIPRequests+1, budgetCalls.Load(), "selected VIP group limit rejects before Mock upstream dispatch")
+	unauthorizedGroup := strings.Replace(playgroundBody, `"model":`, `"group":"not-authorized","model":`, 1)
+	beforeUnauthorizedGroup := budgetCalls.Load()
+	unauthorizedRequest := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(unauthorizedGroup))
+	unauthorizedRequest.Header.Set("Content-Type", "application/json")
+	unauthorizedRequest.Header.Set("Authorization", "Bearer "+customers[0].access)
+	unauthorizedResponse := httptest.NewRecorder()
+	send(unauthorizedResponse, unauthorizedRequest)
+	require.Equal(t, http.StatusForbidden, unauthorizedResponse.Code)
+	require.Equal(t, beforeUnauthorizedGroup, budgetCalls.Load(), "unauthorized group rejects before Mock upstream dispatch")
+	// The ordinary API key continues to use its token's default group policy.
+	for range 2 {
+		defaultAPIRequest := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(playgroundBody))
+		defaultAPIRequest.Header.Set("Content-Type", "application/json")
+		defaultAPIRequest.Header.Set("Authorization", "Bearer "+customers[0].key)
+		defaultAPIResponse := httptest.NewRecorder()
+		send(defaultAPIResponse, defaultAPIRequest)
+		require.Equal(t, http.StatusOK, defaultAPIResponse.Code, defaultAPIResponse.Body.String())
+	}
+	limitedDefaultAPI := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(playgroundBody))
+	limitedDefaultAPI.Header.Set("Content-Type", "application/json")
+	limitedDefaultAPI.Header.Set("Authorization", "Bearer "+customers[0].key)
+	limitedDefaultAPIResponse := httptest.NewRecorder()
+	send(limitedDefaultAPIResponse, limitedDefaultAPI)
+	require.Equal(t, http.StatusTooManyRequests, limitedDefaultAPIResponse.Code)
+	require.Equal(t, beforeUnauthorizedGroup+2, budgetCalls.Load(), "default API key policy remains separate from the selected Playground VIP policy")
+	beforeLimitedPlayground := budgetCalls.Load()
+	limitedBody := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundBody))
+	limitedBody.Header.Set("Content-Type", "application/json")
+	limitedBody.Header.Set("Authorization", "Bearer "+customers[0].access)
+	limitedResponse := httptest.NewRecorder()
+	send(limitedResponse, limitedBody)
+	require.Equal(t, http.StatusTooManyRequests, limitedResponse.Code)
+	require.Equal(t, beforeLimitedPlayground, budgetCalls.Load(), "group success-rate limit denies before upstream dispatch")
+	setting.ModelRequestRateLimitEnabled = false
+	budgetBeforeDenial := model.UpstreamBudget{}
+	require.NoError(t, model.DB.First(&budgetBeforeDenial, "channel_id = ?", channel.Id).Error)
+	budgetBeforeDenial.LimitMicros = budgetBeforeDenial.ChargedMicros
+	require.NoError(t, model.ConfigureUpstreamBudget(context.Background(), model.DB, budgetBeforeDenial, budgetBeforeDenial.Revision))
+	beforeBudgetDenied := budgetCalls.Load()
+	var userBeforeBudgetDenied model.User
+	require.NoError(t, model.DB.First(&userBeforeBudgetDenied, customers[0].user.Id).Error)
+	deniedPlayground := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundBody))
+	deniedPlayground.Header.Set("Content-Type", "application/json")
+	deniedPlayground.Header.Set("Authorization", "Bearer "+customers[0].access)
+	deniedResponse := httptest.NewRecorder()
+	send(deniedResponse, deniedPlayground)
+	require.GreaterOrEqual(t, deniedResponse.Code, http.StatusBadRequest)
+	require.Equal(t, beforeBudgetDenied, budgetCalls.Load(), "exhausted upstream budget denies before the OpenAI mock")
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	var afterBudgetDenied model.User
+	require.NoError(t, model.DB.First(&afterBudgetDenied, customers[0].user.Id).Error)
+	require.Equal(t, userBeforeBudgetDenied.Quota, afterBudgetDenied.Quota, "denied Playground pre-consumption is refunded")
+	budgetBeforeDenial.LimitMicros = 100
+	require.NoError(t, model.ConfigureUpstreamBudget(context.Background(), model.DB, budgetBeforeDenial, budgetBeforeDenial.Revision+1))
+	require.NoError(t, store.SetStatus(context.Background(), credentials.Principal{TenantID: "default", UserID: "synthetic-admin", PlatformOperator: true}, head.ID, head.Revision, "revoked"))
+	beforeRevoked := budgetCalls.Load()
+	revokedPlayground := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(playgroundBody))
+	revokedPlayground.Header.Set("Content-Type", "application/json")
+	revokedPlayground.Header.Set("Authorization", "Bearer "+customers[0].access)
+	revokedResponse := httptest.NewRecorder()
+	send(revokedResponse, revokedPlayground)
+	require.GreaterOrEqual(t, revokedResponse.Code, http.StatusBadRequest)
+	require.Equal(t, beforeRevoked, budgetCalls.Load(), "revoked credentials deny before the OpenAI mock")
 	// Close the fixture's registration window and prove rejection before return.
 	common.RegisterEnabled, common.PasswordRegisterEnabled = false, false
 	require.Equal(t, false, api("POST", "/api/user/register", "", map[string]any{"username": "c1-closed", "password": "Synthetic-C1-Only!2026"})["success"])
-	t.Log("success charge=1000; failure refunded; zero-wallet blocked before upstream; cross-user wallet/log/key isolation passed; registration closed")
+	t.Log("success charge/refund; zero-wallet blocked before upstream; cross-user token/log/wallet isolation; supplier credential API denied; Playground wallet charge and user/group rate limit passed; registration closed")
 }

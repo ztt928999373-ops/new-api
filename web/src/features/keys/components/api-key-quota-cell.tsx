@@ -46,11 +46,21 @@ export function ApiKeyQuotaCell(props: ApiKeyQuotaCellProps) {
   const percentage = hasProgress
     ? Math.min(100, Math.max(0, (remaining / total) * 100))
     : 0
-  const formattedUsed = formatQuotaWithCurrency(used, { showSymbol: false })
+  const formattedUsed = formatQuotaWithCurrency(used, {
+    showSymbol: false,
+    digitsSmall: 8,
+    minimumNonZero: 0,
+  })
   const formattedRemaining = formatQuotaWithCurrency(remaining, {
     showSymbol: false,
+    digitsSmall: 8,
+    minimumNonZero: 0,
   })
-  const formattedTotal = formatQuotaWithCurrency(total, { showSymbol: false })
+  const formattedTotal = formatQuotaWithCurrency(total, {
+    showSymbol: false,
+    digitsSmall: 8,
+    minimumNonZero: 0,
+  })
   const formattedPercentage = new Intl.NumberFormat(
     toIntlLocale(i18n.resolvedLanguage || i18n.language),
     { maximumFractionDigits: 1 }

@@ -196,6 +196,18 @@ it.each([
   }
 )
 
+it('shows exact small non-zero API key quotas in the key row and details', async () => {
+  renderQuota({ ...key, remain_quota: 499_982, used_quota: 18 })
+  const button = screen.getByRole('button')
+  expect(button).toHaveTextContent('0.999964')
+  expect(button).toHaveTextContent('0.000036')
+  expect(button).not.toHaveTextContent('0.0001')
+  await userEvent.click(button)
+  const details = await screen.findByRole('dialog')
+  expect(within(details).getByText('0.000036')).toBeInTheDocument()
+  expect(within(details).getByText('0.999964')).toBeInTheDocument()
+})
+
 it('shows unlimited with cumulative usage and explains it on demand', async () => {
   renderQuota({ ...key, unlimited_quota: true })
   const button = screen.getByRole('button', { name: /Unlimited/ })
