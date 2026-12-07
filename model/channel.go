@@ -852,6 +852,12 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		if channel.CredentialRef != "" {
 			return errors.New("managed slot operation unsupported")
 		}
+		// Automatic failures must never replace an administrator's manual disable.
+		// Keep this guard on the database row locked above so a stale cache cannot
+		// reopen a channel that an administrator intentionally disabled.
+		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
+			return nil
+		}
 		overrides := channel.ChannelInfo.IsMultiKey && usingKey == "" && status == common.ChannelStatusManuallyDisabled && reason != ChannelStatusReasonAllKeysDisabled && channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
 		if channel.Status == status && !overrides {
 			return nil

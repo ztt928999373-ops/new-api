@@ -311,3 +311,17 @@ func testCommittedChannelRefreshFailure(t *testing.T) {
 		require.False(t, IsChannelEnabledForGroupModel("default", "synthetic-failure", ch.Id))
 	}
 }
+
+func TestAutoDisableKeepsManualChannelDisable(t *testing.T) {
+	setupChannelStatusTest(t)
+
+	channel := Channel{Name: "manual-disable", Key: "key-a", Status: common.ChannelStatusManuallyDisabled}
+	require.NoError(t, DB.Create(&channel).Error)
+
+	changed := UpdateChannelStatus(channel.Id, "key-a", common.ChannelStatusAutoDisabled, "provider rejected key")
+	assert.False(t, changed)
+
+	var stored Channel
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status)
+}

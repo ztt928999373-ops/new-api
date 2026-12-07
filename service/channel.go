@@ -64,8 +64,11 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
-	if types.IsChannelError(err) {
+	switch RelayErrorSource(err) {
+	case "channel":
 		return true
+	case "local":
+		return false
 	}
 	if types.IsSkipRetryError(err) {
 		return false
