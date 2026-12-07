@@ -3,7 +3,6 @@ package model
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -124,7 +123,7 @@ func validUserCacheMAC(key string, user *UserBase) bool {
 }
 
 func authCacheMAC(key string, payload any) string {
-	data, err := json.Marshal(payload)
+	data, err := common.Marshal(payload)
 	if err != nil {
 		return ""
 	}

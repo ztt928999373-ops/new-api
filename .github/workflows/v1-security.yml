@@ -90,6 +90,7 @@ jobs:
           go test -json -race -count=3 ./service -run '^TestUpdateVideoTasksSlowChannelDoesNotBlockOtherChannels$' > "$RUNNER_TEMP/v1-security/service-polling-observation-race.jsonl"
           go test -json -race -count=1 ./model -run '^TestOverallChannelStatusIndependentOfCredentials$' > "$RUNNER_TEMP/v1-security/channel-status.jsonl"
           go test -json -race -count=1 ./model -run '^TestTokenRevocation' > "$RUNNER_TEMP/v1-security/token-revocation.jsonl"
+          go test -json -race -count=1 ./model -run '^TestTokenCacheIntegrityWithRealRedis$' > "$RUNNER_TEMP/v1-security/token-cache-real-redis.jsonl"
           go test -json -race -count=1 ./service/credentials > "$RUNNER_TEMP/v1-security/credentials.jsonl"
           go test -json -race -count=1 ./router -run '^TestChannelKeySecurity' > "$RUNNER_TEMP/v1-security/channel-key-security.jsonl"
           for database in sqlite mysql postgres; do

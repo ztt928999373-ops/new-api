@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -66,6 +67,118 @@ func (h *tokenAuthorizationReadBarrier) AfterProcess(_ context.Context, cmd redi
 		<-h.release
 	}
 	return nil
+}
+
+func TestTokenCacheIntegrityRejectsLegacyTamperedAndExpiredMetadata(t *testing.T) {
+	useUserCacheMiniRedis(t)
+	for _, tc := range []struct {
+		name   string
+		mutate func(string) error
+	}{
+		{
+			name: "legacy unsigned cache",
+			mutate: func(key string) error {
+				return common.RDB.HDel(context.Background(), getTokenCacheKey(key), "CacheMAC", "CacheExpiresAt").Err()
+			},
+		},
+		{
+			name: "tampered authorization metadata",
+			mutate: func(key string) error {
+				return common.RDB.HSet(context.Background(), getTokenCacheKey(key), "Status", common.TokenStatusDisabled).Err()
+			},
+		},
+		{
+			name: "expired signature",
+			mutate: func(key string) error {
+				return common.RDB.HSet(context.Background(), getTokenCacheKey(key), "CacheExpiresAt", time.Now().Add(-time.Minute).UnixMilli()).Err()
+			},
+		},
+		{
+			name: "unreadable metadata and malformed counter",
+			mutate: func(key string) error {
+				return common.RDB.HSet(context.Background(), getTokenCacheKey(key), "Status", "invalid", "RemainQuota", "invalid", "DeletedAt", time.Now().UTC().Format(time.RFC3339)).Err()
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := Token{UserId: 7, Key: "synthetic-cache-integrity-" + strings.ReplaceAll(tc.name, " ", "-"), Name: "integrity", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 70}
+			require.NoError(t, token.Insert())
+			db := DB
+			t.Cleanup(func() { require.NoError(t, db.Unscoped().Delete(&token).Error) })
+			require.NoError(t, cacheSetTokenForTest(token))
+			require.NoError(t, tc.mutate(token.Key))
+			_, err := cacheGetTokenByKey(token.Key)
+			require.Error(t, err, "untrusted token cache must not be returned")
+
+			loaded, err := GetTokenByKey(token.Key, false)
+			require.NoError(t, err, "database snapshot remains authoritative")
+			assert.Equal(t, common.TokenStatusEnabled, loaded.Status)
+			repaired, err := cacheGetTokenByKey(token.Key)
+			require.NoError(t, err, "trusted database snapshot repairs the cache")
+			assert.Equal(t, common.TokenStatusEnabled, repaired.Status)
+			assert.Equal(t, token.Id, repaired.Id)
+			assert.Equal(t, 70, repaired.RemainQuota, "unreadable quota is restored from the database snapshot")
+			assert.False(t, repaired.DeletedAt.Valid, "stray soft-delete metadata is removed")
+		})
+	}
+}
+
+func TestTokenCacheIntegrityWithRealRedis(t *testing.T) {
+	address := os.Getenv("V1_TEST_REDIS_ADDR")
+	if address == "" {
+		t.Skip("V1_TEST_REDIS_ADDR must point to an isolated real Redis instance")
+	}
+	previousRedisEnabled, previousRedisClient := common.RedisEnabled, common.RDB
+	client := redis.NewClient(&redis.Options{Addr: address, MaxRetries: 0})
+	require.NoError(t, client.Ping(context.Background()).Err())
+	common.RDB, common.RedisEnabled = client, true
+	t.Cleanup(func() {
+		common.RDB, common.RedisEnabled = previousRedisClient, previousRedisEnabled
+		require.NoError(t, client.Close())
+	})
+
+	token := Token{UserId: 7, Key: fmt.Sprintf("synthetic-real-redis-cache-%d", time.Now().UnixNano()), Name: "real-redis-integrity", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100}
+	require.NoError(t, token.Insert())
+	db := DB
+	t.Cleanup(func() { require.NoError(t, db.Unscoped().Delete(&token).Error) })
+	cacheKey, fenceKey := getTokenCacheKey(token.Key), getTokenCacheFenceKey(token.Key)
+	t.Cleanup(func() { require.NoError(t, client.Del(context.Background(), cacheKey, fenceKey).Err()) })
+	require.NoError(t, cacheSetTokenForTest(token))
+	require.NoError(t, client.HSet(context.Background(), cacheKey, "Status", common.TokenStatusDisabled).Err())
+	_, err := cacheGetTokenByKey(token.Key)
+	require.Error(t, err, "real Redis metadata tampering must fail integrity verification")
+	loaded, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Equal(t, common.TokenStatusEnabled, loaded.Status)
+	_, err = cacheGetTokenByKey(token.Key)
+	require.NoError(t, err, "the trusted database snapshot must repair Redis metadata")
+
+	start := make(chan struct{})
+	results := make(chan bool, 2)
+	errors := make(chan error, 2)
+	var workers sync.WaitGroup
+	for range 2 {
+		workers.Go(func() {
+			<-start
+			reserved, reserveErr := TryReserveTokenQuota(token.Id, token.Key, 60, false)
+			results <- reserved
+			errors <- reserveErr
+		})
+	}
+	close(start)
+	workers.Wait()
+	successes := 0
+	for range 2 {
+		require.NoError(t, <-errors)
+		if <-results {
+			successes++
+		}
+	}
+	assert.Equal(t, 1, successes, "real Redis atomic reservation must not overdraw the Token")
+	assert.Equal(t, 40, getTokenFromDB(t, token.Id).RemainQuota)
+	cache, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 40, cache.RemainQuota)
 }
 
 func TestTokenRevocationWithOverlappingCachedAuthentication(t *testing.T) {
