@@ -26,6 +26,15 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestIncomingRequestPathNormalizesPlaygroundRouteWithoutChangingRequest(t *testing.T) {
+	c := advancedCustomGinContext("/pg/chat/completions")
+	info := &relaycommon.RelayInfo{RequestURLPath: "/pg/chat/completions?keep=raw"}
+
+	assert.Equal(t, "/v1/chat/completions", incomingRequestPath(c, info))
+	assert.Equal(t, "/pg/chat/completions", c.Request.URL.Path)
+	assert.Equal(t, "/v1/chat/completions", incomingRequestPath(nil, info))
+}
+
 func TestAdaptorUsesExactRouteAndQueryAuth(t *testing.T) {
 	adaptor := &Adaptor{}
 	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{

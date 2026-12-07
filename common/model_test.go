@@ -36,3 +36,19 @@ func TestDeepSeekToolRoutingNamesReportTheirEndpoint(t *testing.T) {
 	}
 	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeOpenAI}, common.GetEndpointTypesByChannelType(constant.ChannelTypeDeepSeek, "deepseek-flash"))
 }
+
+func TestNormalizeRelayPathForPlaygroundRouteMatching(t *testing.T) {
+	for _, test := range []struct {
+		path string
+		want string
+	}{
+		{path: "/pg/chat/completions", want: "/v1/chat/completions"},
+		{path: "/pg/responses", want: "/v1/responses"},
+		{path: "/v1/chat/completions", want: "/v1/chat/completions"},
+		{path: "/pg", want: "/pg"},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			assert.Equal(t, test.want, common.NormalizeRelayPath(test.path))
+		})
+	}
+}

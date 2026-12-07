@@ -27,6 +27,15 @@ const keyBodyReadError = "key_body_read_error"
 
 var ErrRequestBodyTooLarge = errors.New("request body too large")
 
+// NormalizeRelayPath maps Playground relay paths (/pg/...) onto their canonical
+// API path (/v1/...) for route matching while leaving other paths unchanged.
+func NormalizeRelayPath(path string) string {
+	if rest, ok := strings.CutPrefix(path, "/pg/"); ok {
+		return "/v1/" + rest
+	}
+	return path
+}
+
 func IsRequestBodyTooLargeError(err error) bool {
 	if err == nil {
 		return false
