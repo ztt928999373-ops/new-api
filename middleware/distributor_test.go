@@ -16,8 +16,10 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestChannelMatchesExpectedTaskPluginUsesGenericChannelSetting(t *testing.T) {
@@ -204,11 +206,41 @@ func TestTokenModelLimitAllowsExemptAtNameByFullName(t *testing.T) {
 
 func TestDistributeHidesTaskPluginDetailsButLogsDiagnostics(t *testing.T) {
 	require.NoError(t, i18n.Init())
+	previousDB := model.DB
+	previousMainType := common.MainDatabaseType()
 	previousCacheEnabled := common.MemoryCacheEnabled
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	model.DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
 	common.MemoryCacheEnabled = true
-	t.Cleanup(func() { common.MemoryCacheEnabled = previousCacheEnabled })
+	t.Cleanup(func() {
+		model.DB = db
+		common.MemoryCacheEnabled = true
+		require.NoError(t, db.Where("channel_id > ?", 0).Delete(&model.Ability{}).Error)
+		require.NoError(t, db.Where("id > ?", 0).Delete(&model.Channel{}).Error)
+		require.NoError(t, model.InitChannelCache())
+		model.DB = previousDB
+		common.SetMainDatabaseType(previousMainType)
+		common.MemoryCacheEnabled = previousCacheEnabled
+		if previousDB != nil && previousCacheEnabled {
+			require.NoError(t, model.InitChannelCache())
+		}
+		sqlDB, err := db.DB()
+		if err == nil {
+			require.NoError(t, sqlDB.Close())
+		}
+	})
 
 	const group = "private-plugin-error-test-group"
+	channel := &model.Channel{
+		Type: constant.ChannelTypeOpenAI, Name: "disabled-task-model-channel", Key: "synthetic-key",
+		Group: group, Models: "task-model", Status: common.ChannelStatusManuallyDisabled,
+	}
+	require.NoError(t, db.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+	require.NoError(t, model.InitChannelCache())
 	for _, locale := range []struct{ language, message string }{
 		{"en", "No available channel for model task-model under group " + group + ": the model is claimed by a task plugin, which has no enabled channel serving it (distributor)"},
 		{"zh-CN", "分组 " + group + " 下模型 task-model 无可用渠道：该模型由任务插件认领，但当前没有启用的渠道可服务此模型（distributor）"},

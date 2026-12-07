@@ -54,6 +54,9 @@ func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error)
 	if len(groups) == 0 {
 		return false, nil
 	}
+	if DB == nil {
+		return false, errors.New("main database is not initialized")
+	}
 	names := []string{modelName}
 	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
 		names = append(names, normalized)
