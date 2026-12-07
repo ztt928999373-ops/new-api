@@ -40,10 +40,11 @@ func Distribute() func(c *gin.Context) {
 				service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("request rejected"), types.ErrorCodeInvalidRequest, c.Writer.Status(), types.ErrOptionWithSkipRetry()))
 			}
 		}()
+		requestPath := common.NormalizeRelayPath(c.Request.URL.Path)
 		constraints := service.GetChannelConstraints(c)
 		constraints.AddFilter(taskdto.ChannelFilter{
 			Kind:        taskdto.FilterRequestPath,
-			RequestPath: c.Request.URL.Path,
+			RequestPath: requestPath,
 		})
 		service.AppendTaskPluginIdentityFilter(c, c.GetString("expected_task_plugin_key"))
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
@@ -113,7 +114,7 @@ func Distribute() func(c *gin.Context) {
 					Ctx:         c,
 					ModelName:   modelRequest.Model,
 					TokenGroup:  usingGroup,
-					RequestPath: c.Request.URL.Path,
+					RequestPath: requestPath,
 					Retry:       common.GetPointer(0),
 				})
 			}
@@ -122,7 +123,7 @@ func Distribute() func(c *gin.Context) {
 					logTaskPluginChannelDecision(c, selectErr.Channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
 				}
 				message := selectErr.Message
-				if selectErr.NoAvailableChannel {
+				if selectErr.NoAvailableChannel && selectErr.MessageID == i18n.MsgDistributorNoAvailableChannel {
 					message = noAvailableChannelMessage(c, usingGroup, modelRequest.Model)
 				} else if selectErr.MessageID != "" {
 					message = i18n.T(c, selectErr.MessageID, selectErr.Params)

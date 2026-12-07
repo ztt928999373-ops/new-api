@@ -3,6 +3,7 @@ package common
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"testing"
 
@@ -208,6 +209,35 @@ func TestGenRelayInfoKeepsOriginAndLeavesBillingUnset(t *testing.T) {
 	assert.Equal(t, model, info.OriginModelName)
 	assert.Empty(t, info.BillingModelName)
 	assert.Equal(t, model, info.GetBillingModelName())
+}
+
+func TestInitChannelMetaNormalizesPlaygroundPathForAdvancedCustom(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	config := &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
+		IncomingPath:           "/v1/chat/completions",
+		UpstreamPath:           "/v1/chat/completions",
+		Models:                 []string{"native-model"},
+		PassThroughBodyEnabled: true,
+	}}}
+	require.NoError(t, config.Validate())
+
+	for _, channelType := range []int{constant.ChannelTypeAdvancedCustom, constant.ChannelTypeVLLM, constant.ChannelTypeSGLang} {
+		t.Run(fmt.Sprint(channelType), func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/pg/chat/completions", nil)
+			ctx.Set("original_model", "native-model")
+			common.SetContextKey(ctx, constant.ContextKeyChannelType, channelType)
+			common.SetContextKey(ctx, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AdvancedCustom: config})
+
+			info, err := GenRelayInfo(ctx, types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: "native-model"}, nil)
+			require.NoError(t, err)
+			info.InitChannelMeta(ctx)
+
+			require.NotNil(t, info.ChannelMeta)
+			assert.True(t, info.ChannelMeta.ChannelSetting.PassThroughBodyEnabled)
+			assert.Equal(t, "/pg/chat/completions", ctx.Request.URL.Path)
+		})
+	}
 }
 
 func TestInitChannelMetaRestoresRequestReasoningEffortForRetry(t *testing.T) {

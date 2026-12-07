@@ -47,6 +47,25 @@ func GetGroupEnabledModels(group string) []string {
 	return models
 }
 
+// IsModelConfiguredForGroups reports whether the model has any ability entry in
+// the supplied groups, including disabled channels. It is used to distinguish
+// an unknown model from a configured model with no currently usable channel.
+func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error) {
+	if len(groups) == 0 {
+		return false, nil
+	}
+	if DB == nil {
+		return false, errors.New("main database is not initialized")
+	}
+	names := []string{modelName}
+	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+		names = append(names, normalized)
+	}
+	var ability Ability
+	result := DB.Select("channel_id").Where(map[string]any{"group": groups, "model": names}).Limit(1).Find(&ability)
+	return result.RowsAffected > 0, result.Error
+}
+
 func GetEnabledModels() []string {
 	var models []string
 	// Find distinct models
