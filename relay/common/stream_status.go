@@ -1,6 +1,7 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -96,6 +97,22 @@ func (s *StreamStatus) RecordError(msg string) {
 			Message:   msg,
 			Timestamp: time.Now(),
 		})
+	}
+}
+
+// RedactSensitiveValue removes a request-scoped upstream credential from
+// diagnostic stream state before it can be summarized or persisted.
+func (s *StreamStatus) RedactSensitiveValue(secret string) {
+	if s == nil || secret == "" {
+		return
+	}
+	s.mu.Lock()
+	for i := range s.Errors {
+		s.Errors[i].Message = strings.ReplaceAll(s.Errors[i].Message, secret, "[redacted]")
+	}
+	s.mu.Unlock()
+	if s.EndError != nil {
+		s.EndError = errors.New(strings.ReplaceAll(s.EndError.Error(), secret, "[redacted]"))
 	}
 }
 

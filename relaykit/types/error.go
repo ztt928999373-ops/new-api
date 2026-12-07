@@ -179,6 +179,64 @@ func (e *NewAPIError) SetMessage(message string) {
 	e.Err = errors.New(message)
 }
 
+const RedactedSensitiveValue = "[redacted]"
+
+func RedactSensitiveText(message, secret string) string {
+	if message == "" || secret == "" {
+		return message
+	}
+	return strings.ReplaceAll(message, secret, RedactedSensitiveValue)
+}
+
+// RedactSensitiveValue removes a request-scoped upstream credential from all
+// error representations that may be logged or sent to a client.
+func (e *NewAPIError) RedactSensitiveValue(secret string) {
+	if e == nil || secret == "" {
+		return
+	}
+
+	e.SetMessage(RedactSensitiveText(e.Error(), secret))
+	e.errorCode = ErrorCode(RedactSensitiveText(string(e.errorCode), secret))
+	switch failure := e.RelayError.(type) {
+	case OpenAIError:
+		failure.Message = RedactSensitiveText(failure.Message, secret)
+		failure.Type = RedactSensitiveText(failure.Type, secret)
+		failure.Param = RedactSensitiveText(failure.Param, secret)
+		switch code := failure.Code.(type) {
+		case string:
+			failure.Code = RedactSensitiveText(code, secret)
+		case ErrorCode:
+			failure.Code = ErrorCode(RedactSensitiveText(string(code), secret))
+		}
+		failure.Metadata = nil
+		e.RelayError = failure
+	case *OpenAIError:
+		if failure == nil {
+			return
+		}
+		failure.Message = RedactSensitiveText(failure.Message, secret)
+		failure.Type = RedactSensitiveText(failure.Type, secret)
+		failure.Param = RedactSensitiveText(failure.Param, secret)
+		switch code := failure.Code.(type) {
+		case string:
+			failure.Code = RedactSensitiveText(code, secret)
+		case ErrorCode:
+			failure.Code = ErrorCode(RedactSensitiveText(string(code), secret))
+		}
+		failure.Metadata = nil
+	case ClaudeError:
+		failure.Type = RedactSensitiveText(failure.Type, secret)
+		failure.Message = RedactSensitiveText(failure.Message, secret)
+		e.RelayError = failure
+	case *ClaudeError:
+		if failure == nil {
+			return
+		}
+		failure.Type = RedactSensitiveText(failure.Type, secret)
+		failure.Message = RedactSensitiveText(failure.Message, secret)
+	}
+}
+
 // ToOpenAIError masks the upstream addresses in the message; pass those of the
 // channel that produced the error, or none when no channel did.
 func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {

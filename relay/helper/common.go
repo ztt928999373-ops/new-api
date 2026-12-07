@@ -284,10 +284,19 @@ func Done(c *gin.Context) {
 // error event in the client's protocol, and records the failure on the
 // response stream status.
 func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
+	if apiError == nil {
+		return
+	}
+	if key := common.GetContextKeyString(c, constant.ContextKeyChannelKey); key != "" {
+		apiError.RedactSensitiveValue(key)
+	}
 	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 	if status == nil {
 		status = relaycommon.NewStreamStatus()
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
+	}
+	if key := common.GetContextKeyString(c, constant.ContextKeyChannelKey); key != "" {
+		status.RedactSensitiveValue(key)
 	}
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
 	upstreamURLs := common.UpstreamAddresses(c)

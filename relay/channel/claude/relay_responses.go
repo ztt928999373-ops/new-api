@@ -70,7 +70,14 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		return sendResponsesEvent(event.Type, event.Payload)
 	}
 	failResponsesStream := func(err error) bool {
-		failureResults, handled := state.FailResponsesStream("server_error", err.Error(), "")
+		message := ""
+		if err != nil {
+			message = err.Error()
+		}
+		if key := common.GetContextKeyString(c, constant.ContextKeyChannelKey); key != "" {
+			message = types.RedactSensitiveText(message, key)
+		}
+		failureResults, handled := state.FailResponsesStream("server_error", message, "")
 		if !handled {
 			return false
 		}

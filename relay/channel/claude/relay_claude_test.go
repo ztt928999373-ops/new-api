@@ -134,6 +134,58 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 	}
 }
 
+func TestClaudeStreamErrorsRedactProviderCredentialsAcrossFormats(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	const secret = "synthetic-provider-secret"
+	upstreamError := fmt.Sprintf(`{"type":"error","error":{"type":"overloaded_error","message":"upstream rejected credential %s"}}`, secret)
+	for _, tc := range []struct {
+		name   string
+		format types.RelayFormat
+	}{
+		{name: "native Claude SSE", format: types.RelayFormatClaude},
+		{name: "OpenAI Chat Completions conversion", format: types.RelayFormatOpenAI},
+		{name: "OpenAI Responses conversion", format: types.RelayFormatOpenAIResponses},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, secret)
+			info := &relaycommon.RelayInfo{
+				RelayFormat: tc.format,
+				IsStream:    true,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-opus-4-8"},
+			}
+			info.SetEstimatePromptTokens(1200)
+			body := strings.Join([]string{
+				`data: {"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-8","usage":{"input_tokens":1000,"output_tokens":1}}}`,
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`,
+				"data: " + upstreamError,
+			}, "\n\n") + "\n\n"
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+
+			handler := ClaudeStreamHandler
+			if tc.format == types.RelayFormatOpenAIResponses {
+				handler = ClaudeResponsesStreamHandler
+			}
+			usage, apiErr := handler(c, resp, info)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			output := recorder.Body.String()
+			assert.NotContains(t, output, secret)
+			assert.Contains(t, output, "[redacted]")
+			assert.NotContains(t, info.StreamStatus.Summary(), secret)
+		})
+	}
+}
+
 func TestResponseOpenAI2ClaudeToolUseInputIsObject(t *testing.T) {
 	tests := []struct {
 		name string

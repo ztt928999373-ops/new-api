@@ -1,7 +1,6 @@
 package service
 
 import (
-	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -72,27 +71,9 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	// Remove the actual request key before logging, persistence and client output.
 	// Legacy channels carry the same request-scoped key, without a managed lease.
 	if channelError.UsingKey != "" {
-		key := channelError.UsingKey
-		err.SetMessage(strings.ReplaceAll(err.Error(), key, "[redacted]"))
-		if failure, ok := err.RelayError.(types.OpenAIError); ok {
-			failure.Message = strings.ReplaceAll(failure.Message, key, "[redacted]")
-			failure.Type = strings.ReplaceAll(failure.Type, key, "[redacted]")
-			failure.Param = strings.ReplaceAll(failure.Param, key, "[redacted]")
-			if code, ok := failure.Code.(string); ok {
-				failure.Code = strings.ReplaceAll(code, key, "[redacted]")
-			}
-			if code, ok := failure.Code.(types.ErrorCode); ok {
-				failure.Code = types.ErrorCode(strings.ReplaceAll(string(code), key, "[redacted]"))
-			}
-			failure.Metadata = nil
-			err.RelayError = failure
-			if code := strings.ReplaceAll(string(err.GetErrorCode()), key, "[redacted]"); code != string(err.GetErrorCode()) {
-				// The upstream-controlled code is also retained privately by the
-				// error value and may enter admin_info independently of its body.
-				failure.Code = code
-				*err = *types.WithOpenAIError(failure, err.StatusCode)
-			}
-		}
+		// A compatible upstream can echo its Authorization value in an error
+		// envelope. Redact every representation before logging or persistence.
+		err.RedactSensitiveValue(channelError.UsingKey)
 	}
 	upstreamURLs := common.UpstreamAddresses(c)
 	logger.LogError(c, common.LogText("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.MaskSensitiveErrorWithStatusCode(upstreamURLs...))))
