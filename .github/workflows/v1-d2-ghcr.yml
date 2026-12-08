@@ -56,6 +56,7 @@ jobs:
       actions: read
       packages: write
     env:
+      D2_LOCAL_EVIDENCE: ${{ runner.temp }}/d2-local
       RELEASE_SHA: ${{ needs.qualification.outputs.sha }}
       RELEASE_IMAGE: ghcr.io/ztt928999373-ops/suanjie-api:sha-${{ needs.qualification.outputs.sha }}
     steps:
@@ -81,18 +82,7 @@ jobs:
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c
       - name: 构建并校验元数据和许可证（不推送）
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
-          docker buildx build --platform linux/amd64 --provenance=false --load \
-            --build-arg "SOURCE_REVISION=$RELEASE_SHA" \
-            --label "org.opencontainers.image.revision=$RELEASE_SHA" \
-            --label "org.opencontainers.image.version=sha-$RELEASE_SHA" \
-            --label 'org.opencontainers.image.source=https://github.com/ztt928999373-ops/new-api' \
-            --label 'org.opencontainers.image.licenses=AGPL-3.0-only' -t "$RELEASE_IMAGE" .
-          docker image inspect "$RELEASE_IMAGE" > /tmp/d2-inspect.json
-          node -e "const fs=require('node:fs'); require('./.github/automation/ghcr-release.cjs').validateMetadata(JSON.parse(fs.readFileSync('/tmp/d2-inspect.json','utf8'))[0],process.env.RELEASE_SHA)"
-          docker run --rm --network none --entrypoint sha256sum "$RELEASE_IMAGE" /licenses/LICENSE /licenses/NOTICE /licenses/THIRD-PARTY-LICENSES.md | awk '{print $1}' > /tmp/d2-image-licenses
-          sha256sum LICENSE NOTICE THIRD-PARTY-LICENSES.md | awk '{print $1}' | diff - /tmp/d2-image-licenses
+          bash .github/automation/ghcr-build-local.sh
       - name: 推送前再次核对全部检查及旧标签
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea9
         env:
@@ -119,6 +109,7 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
+          node -e 'const d=require(process.env.D2_LOCAL_EVIDENCE+"/digest.json"); if (!/^sha256:[0-9a-f]{64}$/.test(d.configDigest)) process.exit(1)'
           printf attempted > /tmp/d2-push-attempted
           docker buildx build --platform linux/amd64 --provenance=false \
             --build-arg "SOURCE_REVISION=$RELEASE_SHA" \
@@ -145,7 +136,7 @@ jobs:
             if (attempted) {
               try {
                 const digest = JSON.parse(fs.readFileSync('/tmp/d2-pushed.json', 'utf8'))['containerimage.digest'];
-                const configDigest = JSON.parse(fs.readFileSync('/tmp/d2-inspect.json', 'utf8'))[0].Id;
+                const configDigest = JSON.parse(fs.readFileSync(`${process.env.D2_LOCAL_EVIDENCE}/digest.json`, 'utf8')).configDigest;
                 reference = await release.verifyRemoteDigest({sha: process.env.RELEASE_SHA, digest, configDigest, actor: context.actor, token: process.env.GHCR_TOKEN});
                 verified = true;
               } catch {

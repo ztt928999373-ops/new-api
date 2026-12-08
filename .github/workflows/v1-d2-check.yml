@@ -4,13 +4,13 @@ on:
     branches: [product/v1]
   pull_request:
     branches: [product/v1]
-    paths: ['.github/automation/ghcr-*', '.github/automation/*d2_container_acceptance.py', '.github/workflows/v1-d2-*.yml', 'deploy/d2/**', '**/go.mod', '**/go.sum']
+    paths: ['.github/automation/ghcr-*', '.github/automation/ghcr_local_digest.py', '.github/automation/*d2_container_acceptance.py', '.github/workflows/v1-d2-*.yml', 'deploy/d2/**', '**/go.mod', '**/go.sum']
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
@@ -24,3 +24,18 @@ jobs:
           bun-version: '1.4.4'
       - run: bun .github/automation/ghcr-workflow-check.mjs
       - run: node --test .github/automation/ghcr-release.test.cjs
+      - name: Use the release Buildx setup (no Registry write)
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c
+      - name: Verify loaded-image digests on the release runner (no push)
+        env:
+          RELEASE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RELEASE_IMAGE: suanjie-d2-no-push:sha-${{ github.event.pull_request.head.sha || github.sha }}
+          D2_LOCAL_EVIDENCE: ${{ runner.temp }}/d2-local
+        run: |
+          set -euo pipefail
+          docker version
+          docker buildx version
+          docker buildx inspect --bootstrap
+          docker info --format 'Storage driver={{.Driver}} DriverStatus={{json .DriverStatus}}'
+          bash .github/automation/ghcr-build-local.sh
+          cat "$D2_LOCAL_EVIDENCE/digest.json" >> "$GITHUB_STEP_SUMMARY"

@@ -19,6 +19,8 @@ import tempfile
 import time
 from urllib.parse import quote
 
+from ghcr_local_digest import verify_saved_image
+
 IMAGE = 'ghcr.io/ztt928999373-ops/suanjie-api@sha256:48b24819d54e2a1d0d31486978ddaffe9cdc6e6b4aec28ffdb514f30dcc39d64'
 REVISION = 'fe93204679e85566a965cb452f165089f814e008'
 CONFIG = 'sha256:3e40965f507e189dba61faba396c72e3e671a9cfadfda80f21878e401037c1d2'
@@ -438,7 +440,7 @@ class Acceptance:
                       '"ReadonlyRootfs":{{json .HostConfig.ReadonlyRootfs}},"NetworkMode":{{json .HostConfig.NetworkMode}},'
                       '"Owner":{{json (index .Config.Labels "' + LABEL + '")}},"Mounts":{{json .Mounts}}}')
         config = json.loads(self.docker('inspect', '--format', projection, self.state['container'], timeout=DIAGNOSTIC_TIMEOUT))
-        require(config['Owner'] == self.state['owner'] and config['Image'] == CONFIG, 'D2_PROBE_OWNERSHIP')
+        require(config['Owner'] == self.state['owner'] and config['Image'] == self.report.get('local_image_inspect_id'), 'D2_PROBE_OWNERSHIP')
         result['container_config'] = self.diagnostic_value({key: config[key] for key in
             ('User', 'WorkingDir', 'UsernsMode', 'CapDrop', 'CapAdd', 'Privileged', 'GroupAdd', 'SecurityOpt', 'ReadonlyRootfs', 'NetworkMode')})
         image = json.loads(self.docker('image', 'inspect', '--format', '{{json .Config.User}}', IMAGE, timeout=DIAGNOSTIC_TIMEOUT))
@@ -517,7 +519,12 @@ class Acceptance:
         self.passed()
         self.step('identity')
         image = json.loads(self.docker('image', 'inspect', IMAGE))[0]
-        require(IMAGE in image.get('RepoDigests', []) and image['Id'] == CONFIG, 'D2_IMAGE_DIGEST_MISMATCH')
+        require(IMAGE in image.get('RepoDigests', []), 'D2_IMAGE_DIGEST_MISMATCH')
+        try:
+            local = verify_saved_image(['docker', '--host=unix:///var/run/docker.sock'], IMAGE, image, env=self.env)
+        except Exception:
+            raise RuntimeError('D2_LOCAL_DIGEST_UNVERIFIED') from None
+        require(local['configDigest'] == CONFIG, 'D2_IMAGE_DIGEST_MISMATCH')
         # Reuse the existing D2 metadata and image-secret validator, not a new policy.
         validator = Path(__file__).with_name('ghcr-release.cjs')
         program = "let s='';process.stdin.on('data',b=>s+=b);process.stdin.on('end',()=>require(process.argv[1]).validateMetadata(JSON.parse(s),process.argv[2]));"
@@ -525,7 +532,9 @@ class Acceptance:
                                 env=self.env, capture_output=True, text=True, timeout=30)
         require(result.returncode == 0, 'D2_IMAGE_METADATA_MISMATCH')
         self.report['image_size'] = image['Size']
-        self.report['local_config_digest'] = image['Id']
+        self.report['local_config_digest'] = local['configDigest']
+        self.report['local_image_inspect_id'] = image['Id']
+        self.report['local_manifest_digest'] = local['localManifestDigest']
         self.report['platform'] = image['Os'] + '/' + image['Architecture']
         self.passed()
         self.step('seed')

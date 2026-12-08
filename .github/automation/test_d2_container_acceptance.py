@@ -13,6 +13,8 @@ import unittest
 from unittest.mock import patch, MagicMock
 
 import d2_container_acceptance as d2
+from ghcr_local_digest import read_image_archive
+import tarfile
 
 
 class Guards(unittest.TestCase):
@@ -32,6 +34,58 @@ class Guards(unittest.TestCase):
 
     def job(self):
         return d2.Acceptance(self.root, {})
+
+    def test_image_store_config_digest_uses_archive_bytes_not_inspect_id(self):
+        def blob(value):
+            return json.dumps(value).encode()
+
+        def digest(raw):
+            return 'sha256:' + hashlib.sha256(raw).hexdigest()
+
+        config = blob({'os': 'linux', 'architecture': 'amd64', 'config': {'Entrypoint': ['/new-api']}})
+        config_hash = digest(config)
+        manifest = blob({'schemaVersion': 2, 'config': {'digest': config_hash}})
+        manifest_hash = digest(manifest)
+        other = 'sha256:' + '0' * 64
+        for case, oci, metadata_config, expected in (
+            ('classic', False, config_hash, None),
+            ('oci', True, None, None),
+            ('wrong-metadata', True, manifest_hash, 'D2_LOCAL_EXPORT_CONFIG_MISMATCH'),
+            ('tampered-config', False, config_hash, 'D2_LOCAL_BLOB_HASH_MISMATCH'),
+            ('wrong-id', False, config_hash, 'D2_LOCAL_IMAGE_ID_INVALID'),
+            ('missing-manifest', True, None, 'D2_LOCAL_ARCHIVE_ENTRY_INVALID'),
+        ):
+            with self.subTest(case=case):
+                path = ('blobs/sha256/' + config_hash[7:]) if oci else config_hash[7:] + '.json'
+                files = {'manifest.json': blob([{'Config': path}]), path: config}
+                if oci:
+                    files['index.json'] = blob({'schemaVersion': 2, 'manifests': [{'digest': manifest_hash}]})
+                    files['blobs/sha256/' + manifest_hash[7:]] = manifest
+                if case == 'tampered-config':
+                    files[path] += b' '
+                if case == 'missing-manifest':
+                    del files['blobs/sha256/' + manifest_hash[7:]]
+                metadata = {'containerimage.digest': manifest_hash}
+                if metadata_config is not None:
+                    metadata['containerimage.config.digest'] = metadata_config
+                image = {'Id': other if case == 'wrong-id' else manifest_hash if oci else config_hash,
+                         'Config': {'Entrypoint': ['/new-api']}}
+                stream = io.BytesIO()
+                with tarfile.open(fileobj=stream, mode='w') as archive:
+                    for key, raw in files.items():
+                        member = tarfile.TarInfo(key)
+                        member.size = len(raw)
+                        archive.addfile(member, io.BytesIO(raw))
+                stream.seek(0)
+                with tarfile.open(fileobj=stream) as archive:
+                    if expected:
+                        with self.assertRaisesRegex(ValueError, expected):
+                            read_image_archive(archive, image, metadata)
+                    else:
+                        result = read_image_archive(archive, image, metadata)
+                        self.assertEqual(result['configDigest'], config_hash)
+                        self.assertEqual(result['imageInspectId'], image['Id'])
+                        self.assertEqual(result['localManifestDigest'], manifest_hash if oci else None)
 
     def test_pinned_image_matches_published_release_and_license_files(self):
         self.assertEqual(d2.IMAGE, 'ghcr.io/ztt928999373-ops/suanjie-api@sha256:48b24819d54e2a1d0d31486978ddaffe9cdc6e6b4aec28ffdb514f30dcc39d64')
@@ -153,17 +207,20 @@ class Guards(unittest.TestCase):
             if args[0] == 'info':
                 return str(self.root)
             if args[:2] == ('image', 'inspect'):
-                return json.dumps([{'RepoDigests': [d2.IMAGE], 'Id': d2.CONFIG, 'Size': 100,
+                return json.dumps([{'RepoDigests': [d2.IMAGE], 'Id': d2.IMAGE.split('@')[1], 'Size': 100,
                                     'Os': 'linux', 'Architecture': 'amd64'}])
             if args[0] == 'create':
                 raise RuntimeError('D2_TEST_STOP')
             return ''
-        with patch.object(job, 'docker', side_effect=docker), patch.object(job, 'resource', side_effect=[None, None, {'Labels': {d2.LABEL: job.state['owner']}, 'Driver': 'local', 'Options': None}]), \
+        with patch('d2_container_acceptance.verify_saved_image', return_value={'configDigest': d2.CONFIG, 'localManifestDigest': d2.IMAGE.split('@')[1]}), \
+             patch.object(job, 'docker', side_effect=docker), patch.object(job, 'resource', side_effect=[None, None, {'Labels': {d2.LABEL: job.state['owner']}, 'Driver': 'local', 'Options': None}]), \
              patch('shutil.disk_usage') as usage, patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, '', '')):
             usage.return_value.free = d2.MIN_FREE + 1024
             with self.assertRaisesRegex(RuntimeError, 'D2_TEST_STOP'):
                 job.run()
         create = next(args for args in commands if args[0] == 'create')
+        self.assertEqual(job.report['local_config_digest'], d2.CONFIG)
+        self.assertEqual(job.report['local_image_inspect_id'], d2.IMAGE.split('@')[1])
         self.assertEqual(create[-1], d2.IMAGE)
         self.assertIn('--network=none', create)
         self.assertIn('--pull=never', create)
@@ -421,7 +478,8 @@ class Guards(unittest.TestCase):
                 'uid_MAP=0 0 4294967295\ngid_MAP=0 0 4294967295\n')
 
     def storage_config(self, job):
-        return {'Id': 'a' * 64, 'Image': d2.CONFIG, 'Owner': job.state['owner'],
+        job.report['local_image_inspect_id'] = d2.IMAGE.split('@')[1]
+        return {'Id': 'a' * 64, 'Image': job.report['local_image_inspect_id'], 'Owner': job.state['owner'],
                 'User': '1001:1001', 'WorkingDir': '/data', 'UsernsMode': '', 'CapDrop': ['ALL'],
                 'SecurityOpt': ['no-new-privileges:true'], 'ReadonlyRootfs': True, 'NetworkMode': 'none',
                 'CapAdd': None, 'Privileged': False, 'GroupAdd': None,
@@ -833,7 +891,8 @@ class Guards(unittest.TestCase):
                         return json.dumps([{'RepoDigests': [d2.IMAGE], 'Id': d2.CONFIG, 'Size': 100, 'Os': 'linux', 'Architecture': 'amd64'}])
                     return ''
                 owned = {'Labels': {d2.LABEL: job.state['owner']}, 'Driver': 'local', 'Options': None}
-                with patch.object(job, 'docker', side_effect=docker), patch.object(job, 'resource', side_effect=[None, None, owned]), \
+                with patch('d2_container_acceptance.verify_saved_image', return_value={'configDigest': d2.CONFIG, 'localManifestDigest': None}), \
+                     patch.object(job, 'docker', side_effect=docker), patch.object(job, 'resource', side_effect=[None, None, owned]), \
                      patch.object(job, 'prepare_seed_owner', side_effect=RuntimeError('D2_SEED_OWNER_CHANGE_FAILED') if case == 'host_owner_change' else None), \
                      patch.object(job, 'copy_seed') as copy, \
                      patch.object(job, 'storage_diagnostics', return_value=evidence), \

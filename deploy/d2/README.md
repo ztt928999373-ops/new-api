@@ -34,7 +34,7 @@ GITHUB_TOKEN 是唯一写入凭据，无 PAT、长期密钥或 id-token。测试
 - https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry
 - https://github.com/moby/buildkit#imageregistry
 
-镜像先用同一隔离 BuildKit builder --load 校验，再利用同 builder 缓存进行 Digest 导出推送，不重复编译应用。关闭 provenance 生成额外索引，首批只发布 Linux amd64 单镜像清单。推送后的清单 config.digest 必须等于预先校验的本地 image Id，配置内容哈希、source/revision/version/license/架构/入口也必须匹配；不以 exporter 报出的字符串单独认定成功。
+镜像先用同一隔离 BuildKit builder --load 校验，再利用同 builder 缓存进行 Digest 导出推送，不重复编译应用。关闭 provenance 生成额外索引，首批只发布 Linux amd64 单镜像清单。推送前从本地 Docker 归档的配置原始字节计算 Config Digest；如果 Buildx `--metadata-file` 提供 `containerimage.config.digest`，两者必须一致。不能从 `image inspect .Id` 推断 Config Digest。CI 与正式发布复用同一无推送验证入口，识别失败时在登录前停止。推送后的清单 config.digest 必须等于推送前预先校验的 Config Digest，配置内容哈希、source/revision/version/license/架构/入口也必须匹配；不以 exporter 报出的字符串单独认定成功。
 
 ## Digest 验证和状态
 
