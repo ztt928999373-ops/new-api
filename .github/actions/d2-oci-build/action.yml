@@ -1,0 +1,62 @@
+name: D2 build and verify OCI without pushing
+description: Export one fixed-source OCI archive and verify the final filesystem and digests
+outputs:
+  tar:
+    description: OCI archive SHA256
+    value: ${{ steps.verify.outputs.tar }}
+  metadata:
+    description: Buildx metadata SHA256
+    value: ${{ steps.verify.outputs.metadata }}
+  manifest:
+    description: OCI Manifest Digest
+    value: ${{ steps.verify.outputs.manifest }}
+  config:
+    description: OCI Config Digest
+    value: ${{ steps.verify.outputs.config }}
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+      with:
+        version: v0.38.1
+        driver-opts: image=docker.io/moby/buildkit@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c
+    - name: Build a single fixed-source OCI archive
+      shell: bash
+      run: |
+        set -euo pipefail
+        sha=$(git rev-parse HEAD)
+        dir="$RUNNER_TEMP/d2-oci"
+        mkdir "$dir"
+        git -c core.autocrlf=false -c core.eol=lf archive "$sha" > "$RUNNER_TEMP/d2-source.tar"
+        docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+          --output "type=oci,oci-mediatypes=true,compression=gzip,dest=$dir/release.tar" \
+          --metadata-file "$dir/buildx.json" --build-arg "SOURCE_REVISION=$sha" \
+          --label "org.opencontainers.image.revision=$sha" \
+          --label "org.opencontainers.image.version=sha-$sha" \
+          --label 'org.opencontainers.image.source=https://github.com/ztt928999373-ops/new-api' \
+          --label 'org.opencontainers.image.licenses=AGPL-3.0-only' - < "$RUNNER_TEMP/d2-source.tar"
+        for name in LICENSE NOTICE THIRD-PARTY-LICENSES.md; do
+          hash=$(git cat-file blob "$sha:$name" | sha256sum)
+          printf '%s  %s\n' "${hash%% *}" "$name"
+        done > "$dir/licenses.sha256"
+    - name: Verify OCI bytes and the final license files without network access
+      id: verify
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/d2-oci"
+        docker build -t d2-oci-tools -f deploy/d2/oci-tools.Dockerfile deploy/d2
+        docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+          --mount "type=bind,src=$dir,dst=/e,readonly" \
+          --mount "type=bind,src=$GITHUB_WORKSPACE/deploy/d2,dst=/d2,readonly" \
+          d2-oci-tools bash -ec '
+            bash /d2/verify-release-oci.sh /e/release.tar /e/buildx.json "$1" /e/licenses.sha256 /tmp/approved.lock >&2
+            bash /d2/transfer-release-oci.sh check local /tmp/approved.lock /e/release.tar /e/buildx.json >&2
+            cat /tmp/approved.lock
+          ' bash "$(git rev-parse HEAD)" > "$dir/approved.lock"
+        mapfile -t lock < "$dir/approved.lock"
+        printf 'tar=%s\nmetadata=%s\nmanifest=%s\nconfig=%s\n' "${lock[@]}" >> "$GITHUB_OUTPUT"
+        {
+          printf '## D2 制品身份\n\n源码 `%s`\n\n' "$(git rev-parse HEAD)"
+          printf 'OCI TAR `%s`\n\nBuildx metadata `%s`\n\nManifest `%s`\n\nConfig `%s`\n' "${lock[@]}"
+        } >> "$GITHUB_STEP_SUMMARY"
