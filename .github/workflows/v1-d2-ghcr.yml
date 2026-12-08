@@ -56,7 +56,6 @@ jobs:
       actions: read
       packages: write
     env:
-      D2_LOCAL_EVIDENCE: ${{ runner.temp }}/d2-local
       RELEASE_SHA: ${{ needs.qualification.outputs.sha }}
       RELEASE_IMAGE: ghcr.io/ztt928999373-ops/suanjie-api:sha-${{ needs.qualification.outputs.sha }}
     steps:
@@ -81,6 +80,8 @@ jobs:
       - name: 配置隔离 BuildKit 构建器
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c
       - name: 构建并校验元数据和许可证（不推送）
+        env:
+          D2_LOCAL_EVIDENCE: ${{ runner.temp }}/d2-local
         run: |
           bash .github/automation/ghcr-build-local.sh
       - name: 推送前再次核对全部检查及旧标签
@@ -109,7 +110,7 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          node -e 'const d=require(process.env.D2_LOCAL_EVIDENCE+"/digest.json"); if (!/^sha256:[0-9a-f]{64}$/.test(d.configDigest)) process.exit(1)'
+          node -e 'const d=require(process.env.RUNNER_TEMP+"/d2-local/digest.json"); if (!/^sha256:[0-9a-f]{64}$/.test(d.configDigest)) process.exit(1)'
           printf attempted > /tmp/d2-push-attempted
           docker buildx build --platform linux/amd64 --provenance=false \
             --build-arg "SOURCE_REVISION=$RELEASE_SHA" \
@@ -136,7 +137,7 @@ jobs:
             if (attempted) {
               try {
                 const digest = JSON.parse(fs.readFileSync('/tmp/d2-pushed.json', 'utf8'))['containerimage.digest'];
-                const configDigest = JSON.parse(fs.readFileSync(`${process.env.D2_LOCAL_EVIDENCE}/digest.json`, 'utf8')).configDigest;
+                const configDigest = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/d2-local/digest.json`, 'utf8')).configDigest;
                 reference = await release.verifyRemoteDigest({sha: process.env.RELEASE_SHA, digest, configDigest, actor: context.actor, token: process.env.GHCR_TOKEN});
                 verified = true;
               } catch {
