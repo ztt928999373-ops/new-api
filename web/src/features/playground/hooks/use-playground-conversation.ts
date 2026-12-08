@@ -55,12 +55,13 @@ export function usePlaygroundConversation({
         toast.error(
           t('Set a positive integer max_tokens value before sending.')
         )
-        return
+        return false
       }
 
       const nextMessages = appendUserMessagePair(messages, text)
       updateMessages(nextMessages)
       sendChat(nextMessages)
+      return true
     },
     [config, messages, updateMessages, sendChat, t]
   )
