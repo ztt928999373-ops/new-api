@@ -1,12 +1,25 @@
 # D2 发布安全门禁与 Digest 发布
 
-## 当前流程及最小修复
+## V1-05F-C2 发布流程
 
-旧流程：手动 SHA → 仅安全回归 → 环境人工审批 → 构建校验 → 标签 HEAD → 推送标签 → 从终端日志提取 Digest。
+`v1-d2-check.yml` 在 Ubuntu 24.04 运行现有回归，并通过与发布准备相同的 Buildx 步骤构建和验收 OCI。正式入口 `v1-d2-ghcr.yml` 仅接受 `product/v1` 当前完整 SHA 的首次手动运行。资格检查复用现有同 SHA CI 门禁。准备 Job 无 Registry 写权限，从固定 SHA 单次导出 OCI 并使用无网络的 rootless umoci 检查最终文件系统。三份许可证均需是普通文件，内容与该 SHA 的 Git blob 一致。此步骤不会运行镜像中的应用。
 
-新流程：手动完整 SHA → 当前提交 D2 测试 → 三类同 SHA push CI 与全部必需 Job 成功 → 环境人工审批 → 再检查 → 不推送构建/元数据/许可证校验 → 推送前再次检查 → 仅按 Digest 推送、不写标签 → Registry 清单/配置/源码身份验证 → 明确发布状态。
+所有者根据准备 Job 的摘要审核源码和四项制品身份。`d2-ghcr-release` 环境限制为 `product/v1`，允许指定所有者本人审批，禁止管理员绕过。审批后重新核对实时主线与 CI，再下载同一运行的固定 Artifact ID。传输步骤复核 OCI TAR 和 Buildx metadata 原始字节，以及 Manifest 和 Config Digest，然后通过临时 Skopeo authfile 认证。传输使用 `--preserve-digests`，目标是固定 `ghcr.io/ztt928999373-ops/suanjie-api@sha256:…`。Skopeo 会在无法保持原始摘要时失败。独立只读 Job 使用 `packages: read`，拉取并复核 Manifest、Config 和所有 Layers。
 
-原有根 Dockerfile、D1 Compose、业务、数据库、Secrets、主管与 U1 均不改变。仅为可靠地产生主线同 SHA 证据，通用 CI 和 D2 专项增加 product/v1 push 触发；不使用旧 PR SHA、旧 merge ref 或本机成功冒充主线 GitHub 成功。
+| 观测结果 | 含义 |
+| --- | --- |
+| 发布步骤明确跳过 | 当前运行未进入传输步骤。 |
+| 传输成功、回读未通过 | `AWAITING_REGISTRY_VERIFICATION`。 |
+| 传输失败或取消且回读未通过 | `UNKNOWN`。若步骤证据丢失且无法排除写入，也按 `UNKNOWN` 处理。 |
+| 独立回读通过 | `REGISTRY_VERIFIED`，确认该 Digest 可取回。传输 Job 失败仍保留原结果。 |
+
+`--retry-times 0` 关闭整次复制命令重试。Skopeo 底层继续处理认证挑战，以及无请求体的 HTTP 429 限流等协议行为。运行中断且没有汇报时，以 Actions 外部状态和准备阶段记录的 Digest 为依据，人工只读查询。需要再次尝试时由所有者重新授权新的运行。部署回滚使用上一份成功验收的 `repository@sha256:…` 和对应数据恢复点。
+
+本地复验可用 `deploy/d2/oci-tools.Dockerfile` 构建已锁版本的工具镜像。使用 `verify-release-oci.sh` 生成四行锁，再用 `transfer-release-oci.sh check local` 校验传输输入。隔离 Registry 用内部网络并设置别名 `registry`，不映射宿主端口。使用 `transfer-release-oci.sh copy local APPROVED_LOCK OCI_TAR BUILDX_JSON` 和 `transfer-release-oci.sh readback local APPROVED_LOCK` 演练按 Digest 写入和回读。公开 CI 仅运行无推送验收。
+
+## 历史发布流程与验收记录
+
+以下保留 C2 之前的验收记录。
 
 ## 发布资格
 
