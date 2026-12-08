@@ -445,7 +445,7 @@ export type PromptInputProps = Omit<
   onSubmit: (
     message: PromptInputMessage,
     event: FormEvent<HTMLFormElement>
-  ) => void | Promise<void>
+  ) => false | void | Promise<void>
   /**
    * Optional className applied to the inner InputGroup wrapper
    * (useful for layout or semantic radius utilities such as rounded-xl).
@@ -753,8 +753,8 @@ export const PromptInput = ({
             .catch(() => {
               // Don't clear on error - user may want to retry
             })
-        } else {
-          // Sync function completed without throwing, clear attachments
+        } else if (result !== false) {
+          // Sync submission was accepted, clear attachments
           clear()
           if (usingProvider) {
             controller.textInput.clear()

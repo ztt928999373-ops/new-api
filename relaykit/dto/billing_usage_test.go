@@ -49,6 +49,29 @@ func TestNewOpenAIChatBillingUsageRequiresTokenContent(t *testing.T) {
 	assert.Equal(t, 1, billingUsage.OpenAIUsage.PromptTokens)
 }
 
+func TestOpenAIUsageWithOnlyCacheCreationInputTokens(t *testing.T) {
+	for _, tc := range []struct{ name, payload string }{
+		{"chat", `{"prompt_tokens_details":{"cache_creation_input_tokens":8}}`},
+		{"responses", `{"input_tokens_details":{"cache_creation_input_tokens":8}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var usage Usage
+			require.NoError(t, kitutil.Unmarshal([]byte(tc.payload), &usage))
+			require.True(t, HasOpenAIUsageTokens(&usage))
+			var billing *BillingUsage
+			if tc.name == "chat" {
+				billing = NewOpenAIChatBillingUsage(&usage)
+			} else {
+				billing = NewOpenAIResponsesBillingUsage(&usage)
+			}
+			require.NotNil(t, billing)
+			canonical, ok := billing.CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, 8, canonical.PromptTokensDetails.CacheCreationInputTokens)
+		})
+	}
+}
+
 func TestImageCacheDetailsSurviveUsageSnapshots(t *testing.T) {
 	var original Usage
 	require.NoError(t, kitutil.Unmarshal([]byte(`{"input_tokens":1000,"input_tokens_details":{"cached_tokens":300,"image_tokens":600,"cached_tokens_details":{"image_tokens":200,"text_tokens":100}}}`), &original))

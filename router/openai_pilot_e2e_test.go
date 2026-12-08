@@ -33,6 +33,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/service/credentials"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
@@ -422,6 +423,31 @@ func testPilotAuthenticatedSettlement(t *testing.T, bailian bool) {
 }
 
 func TestManagedBailianAuthenticatedBudgetSettlement(t *testing.T) {
+	testManagedBailianAuthenticatedBudgetSettlement(t, "", 1000, 0, 0, 7)
+}
+
+func TestManagedBailianCacheWriteAuthenticatedSettlement(t *testing.T) {
+	// Independent fixture rates: retail normal/read/write/output = 2/1/6/4
+	// quota per token; synthetic supplier cost = 1/0.5/4/2 micros per token.
+	// With 11 input and 3 output, ordinary usage is 34 quota / 17 micros;
+	// with 2 read and 3 written, 6 input are ordinary and costs are
+	// 6*2+2*1+3*6+3*4 = 44 quota and 6+1+12+6 = 25 micros.
+	for _, tc := range []struct {
+		name, details            string
+		quota, read, write, cost int
+	}{
+		{"ordinary", `{}`, 34, 0, 0, 17},
+		{"cache_read", `{"cached_tokens":2}`, 32, 2, 0, 16},
+		{"cache_write", `{"cached_tokens":2,"cache_creation_input_tokens":3}`, 44, 2, 3, 25},
+		{"alias_deduplication", `{"cached_tokens":2,"cache_creation_input_tokens":3,"cache_write_tokens":3}`, 44, 2, 3, 25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testManagedBailianAuthenticatedBudgetSettlement(t, tc.details, tc.quota, tc.read, tc.write, tc.cost)
+		})
+	}
+}
+
+func testManagedBailianAuthenticatedBudgetSettlement(t *testing.T, details string, wantQuota, wantRead, wantWrite, wantSyntheticCost int) {
 	oldDB, oldLog := model.DB, model.LOG_DB
 	t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLog })
 	setupRelayRouterTestDB(t)
@@ -449,8 +475,24 @@ func TestManagedBailianAuthenticatedBudgetSettlement(t *testing.T) {
 	t.Setenv("BAILIAN_BASE_URL", baseURL)
 	t.Setenv("BAILIAN_ALLOWED_MODELS", "qwen4-max")
 	previousPrices := ratio_setting.ModelPrice2JSONString()
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"qwen4-max":0.002}`))
 	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	if details == "" {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"qwen4-max":0.002}`))
+	} else {
+		for _, fixture := range []struct {
+			before, value string
+			update        func(string) error
+		}{
+			{ratio_setting.ModelPrice2JSONString(), `{}`, ratio_setting.UpdateModelPriceByJSONString},
+			{ratio_setting.ModelRatio2JSONString(), `{"qwen4-max":2}`, ratio_setting.UpdateModelRatioByJSONString},
+			{ratio_setting.CacheRatio2JSONString(), `{"qwen4-max":0.5}`, ratio_setting.UpdateCacheRatioByJSONString},
+			{ratio_setting.CreateCacheRatio2JSONString(), `{"qwen4-max":3}`, ratio_setting.UpdateCreateCacheRatioByJSONString},
+			{ratio_setting.CompletionRatio2JSONString(), `{"qwen4-max":2}`, ratio_setting.UpdateCompletionRatioByJSONString},
+		} {
+			t.Cleanup(func() { require.NoError(t, fixture.update(fixture.before)) })
+			require.NoError(t, fixture.update(fixture.value))
+		}
+	}
 	previousGroups := ratio_setting.GroupRatio2JSONString()
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1,"svip":1,"bailian-pilot":1}`))
 	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroups)) })
@@ -586,7 +628,15 @@ func TestManagedBailianAuthenticatedBudgetSettlement(t *testing.T) {
 			<-req.Context().Done()
 			return nil, req.Context().Err()
 		default:
-			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"synthetic-bailian-response","model":"qwen4-max","choices":[{"index":0,"message":{"role":"assistant","content":"synthetic answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}}`))}, nil
+			var activeBudget model.UpstreamBudget
+			require.NoError(t, model.DB.First(&activeBudget, "channel_id = ?", channelID).Error)
+			require.EqualValues(t, 100, activeBudget.HeldMicros, "supplier ceiling is reserved before dispatch")
+			require.Zero(t, activeBudget.ChargedMicros)
+			usage := `{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}`
+			if details != "" {
+				usage = `{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14,"prompt_tokens_details":` + details + `}`
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"synthetic-bailian-response","model":"qwen4-max","choices":[{"index":0,"message":{"role":"assistant","content":"synthetic answer"},"finish_reason":"stop"}],"usage":` + usage + `}`))}, nil
 		}
 	})
 
@@ -616,15 +666,24 @@ func TestManagedBailianAuthenticatedBudgetSettlement(t *testing.T) {
 	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
 	var tokenAfter model.Token
 	require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
-	var consumeLog model.Log
-	require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).First(&consumeLog).Error)
+	var consumeLogs []model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Find(&consumeLogs).Error)
+	require.Len(t, consumeLogs, 1)
+	consumeLog := consumeLogs[0]
 	require.Equal(t, 11, consumeLog.PromptTokens)
 	require.Equal(t, 3, consumeLog.CompletionTokens)
 	require.NotContains(t, consumeLog.Content+consumeLog.Other, "synthetic-bailian-upstream-key")
 	require.NotContains(t, consumeLog.Content+consumeLog.Other, clientKey)
 	require.Equal(t, 14, consumeLog.PromptTokens+consumeLog.CompletionTokens)
 	userCharge := consumeLog.Quota
-	require.Equal(t, 1000, userCharge, "synthetic legacy price and 1.0 group ratio settle the 11+3 token usage to this exact quota")
+	require.Equal(t, wantQuota, userCharge)
+	var tokenClasses struct {
+		Read  int `json:"cache_tokens"`
+		Write int `json:"cache_creation_tokens"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(consumeLog.Other, &tokenClasses))
+	require.Equal(t, wantRead, tokenClasses.Read)
+	require.Equal(t, wantWrite, tokenClasses.Write)
 	require.Equal(t, 1000000-userCharge, userAfter.Quota)
 	require.Equal(t, userCharge, userAfter.UsedQuota)
 	require.Equal(t, 1000000-userCharge, tokenAfter.RemainQuota)
@@ -641,7 +700,7 @@ func TestManagedBailianAuthenticatedBudgetSettlement(t *testing.T) {
 	require.Equal(t, int64(100), budgetAfter.ChargedMicros)
 
 	estimated := int64(100)
-	statementPayload := map[string]any{"account": "synthetic-account", "bill": "synthetic-bill-1", "line": "synthetic-line-1", "currency": "USD", "reservation_id": reservation.ID, "actual_micros": 7, "estimated_micros": estimated, "evidence": "synthetic structured bill evidence", "confirmed_final_bill": true}
+	statementPayload := map[string]any{"account": "synthetic-account", "bill": "synthetic-bill-1", "line": "synthetic-line-1", "currency": "USD", "reservation_id": reservation.ID, "actual_micros": wantSyntheticCost, "estimated_micros": estimated, "evidence": "synthetic structured bill evidence", "confirmed_final_bill": true}
 	statement := api(http.MethodPost, fmt.Sprintf("/api/channel/%d/upstream-budget/statements", channelID), adminSession.AccessToken, statementPayload)
 	require.Equal(t, http.StatusOK, statement.Code, statement.Body.String())
 	var statementResult struct {
@@ -651,13 +710,17 @@ func TestManagedBailianAuthenticatedBudgetSettlement(t *testing.T) {
 	require.NoError(t, common.Unmarshal(statement.Body.Bytes(), &statementResult))
 	require.True(t, statementResult.Success)
 	require.Equal(t, "settled", statementResult.Data.State)
-	require.EqualValues(t, 7, statementResult.Data.ActualMicros, "synthetic bill amount is a mock reconciliation datum, not a supplier invoice")
+	require.EqualValues(t, wantSyntheticCost, statementResult.Data.ActualMicros, "synthetic bill amount is a mock reconciliation datum, not a supplier invoice")
 	require.EqualValues(t, 100, statementResult.Data.CeilingMicros)
 	var reconciled model.UpstreamBudget
 	require.NoError(t, model.DB.First(&reconciled, "channel_id = ?", channelID).Error)
 	require.Zero(t, reconciled.HeldMicros)
-	require.EqualValues(t, 7, reconciled.ChargedMicros)
+	require.EqualValues(t, wantSyntheticCost, reconciled.ChargedMicros)
 	require.EqualValues(t, 1, calls.Load(), "reconciliation must not dispatch another upstream request")
+	if details != "" {
+		t.Logf("wallet=%d used=%d key_remaining=%d key_used=%d logs=%d quota=%d prompt=%d read=%d write=%d completion=%d held_before=%d held_after=%d synthetic_cost_micros=%d calls=%d", userAfter.Quota, userAfter.UsedQuota, tokenAfter.RemainQuota, tokenAfter.UsedQuota, len(consumeLogs), userCharge, consumeLog.PromptTokens, tokenClasses.Read, tokenClasses.Write, consumeLog.CompletionTokens, reservation.CeilingMicros, reconciled.HeldMicros, reconciled.ChargedMicros, calls.Load())
+		return
+	}
 
 	// Authentication and channel/budget denial paths remain inside the same
 	// production router and must stop before the mock transport.
@@ -818,6 +881,125 @@ func TestManagedBailianAuthenticatedBudgetSettlement(t *testing.T) {
 // TestClosedCustomerLoop uses the production management and relay routes. Only
 // the isolated fixture's registration window and synthetic quota grant differ
 // from a closed deployment. No payment endpoint or external provider is used.
+func TestClaudePartialFailureAuthenticatedSettlement(t *testing.T) {
+	for _, delivered := range []bool{false, true} {
+		name := "before_output"
+		if delivered {
+			name = "after_output"
+		}
+		t.Run(name, func(t *testing.T) {
+			oldDB, oldLog := model.DB, model.LOG_DB
+			t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLog })
+			setupRelayRouterTestDB(t)
+			require.NoError(t, i18n.Init())
+			require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.Option{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
+			defer func() {
+				require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+			}()
+			cache, batch, consume, retries := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RetryTimes
+			count, streamTimeout := constant.CountToken, constant.StreamingTimeout
+			quotaSettings := operation_setting.GetQuotaSetting()
+			oldQuota := *quotaSettings
+			common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RetryTimes = false, false, true, 1
+			constant.CountToken, constant.StreamingTimeout = true, 5
+			quotaSettings.TrustQuotaUSD, quotaSettings.PreConsumeMultiplier = 0, 1
+			t.Cleanup(func() {
+				common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RetryTimes = cache, batch, consume, retries
+				constant.CountToken, constant.StreamingTimeout = count, streamTimeout
+				*quotaSettings = oldQuota
+				service.InitHttpClient()
+			})
+			prices, ratios, groups := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString(), ratio_setting.GroupRatio2JSONString()
+			t.Cleanup(func() {
+				require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+				require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+				require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(groups))
+			})
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"claude-opus-4-8":2}`))
+			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+
+			const initial = 1000000
+			user := model.User{Username: "synthetic-claude", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", Quota: initial}
+			require.NoError(t, model.DB.Create(&user).Error)
+			key := model.Token{UserId: user.Id, Key: "syntheticclaudeclient", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: initial}
+			require.NoError(t, model.DB.Create(&key).Error)
+			var channelIDs []int
+			for i, host := range []string{"https://primary.invalid", "https://backup.invalid"} {
+				priority := int64(2 - i)
+				channel := model.Channel{Type: constant.ChannelTypeAnthropic, Key: "synthetic-claude-server", Name: host, Status: common.ChannelStatusEnabled, Group: "default", Models: "claude-opus-4-8", BaseURL: &host, Priority: &priority}
+				require.NoError(t, model.DB.Create(&channel).Error)
+				require.NoError(t, channel.AddAbilities(nil))
+				channelIDs = append(channelIDs, channel.Id)
+			}
+
+			service.InitHttpClient()
+			var attempts []string
+			var held int
+			service.GetHttpClient().Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+				require.Contains(t, []string{"primary.invalid", "backup.invalid"}, req.URL.Host)
+				require.Equal(t, "/v1/messages", req.URL.Path)
+				attempts = append(attempts, req.URL.Host)
+				var during model.User
+				var keyDuring model.Token
+				require.NoError(t, model.DB.First(&during, user.Id).Error)
+				require.NoError(t, model.DB.First(&keyDuring, key.Id).Error)
+				if len(attempts) == 1 {
+					held = initial - during.Quota
+					require.Positive(t, held, "wallet is actually debited before upstream")
+				}
+				require.Equal(t, held, initial-during.Quota, "retry must not pre-debit again")
+				require.Equal(t, held, initial-keyDuring.RemainQuota)
+				var body strings.Builder
+				if delivered && req.URL.Host == "primary.invalid" {
+					body.WriteString("data: " + `{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-8","usage":{"input_tokens":1000,"output_tokens":1}}}` + "\n\n")
+					body.WriteString("data: " + `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hello"}}` + "\n\n")
+				}
+				body.WriteString("data: " + `{"type":"error","error":{"type":"overloaded_error","message":"synthetic overload"}}` + "\n\n")
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body.String()))}, nil
+			})
+			engine := gin.New()
+			engine.Use(middleware.RequestId())
+			SetRelayRouter(engine)
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-opus-4-8","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Api-Key", "syntheticclaudeclient")
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, req)
+			require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+			var wallet model.User
+			var afterKey model.Token
+			var logs []model.Log
+			require.NoError(t, model.DB.First(&wallet, user.Id).Error)
+			require.NoError(t, model.DB.First(&afterKey, key.Id).Error)
+			require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Find(&logs).Error)
+			want := 0
+			if delivered {
+				// Trusted 1000 input plus two accounted output tokens, at 2/10 quota.
+				want = 2020
+				require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+				require.Contains(t, response.Body.String(), `"thinking":"hello"`)
+				require.Equal(t, 1, strings.Count(response.Body.String(), "event: error"))
+				require.Equal(t, []string{"primary.invalid"}, attempts)
+				require.Len(t, logs, 1)
+				require.Equal(t, want, logs[0].Quota)
+				require.Equal(t, channelIDs[0], logs[0].ChannelId)
+				require.Equal(t, 1000, logs[0].PromptTokens)
+				require.Equal(t, 2, logs[0].CompletionTokens)
+			} else {
+				require.Contains(t, response.Body.String(), "overloaded_error")
+				require.Equal(t, []string{"primary.invalid", "backup.invalid"}, attempts)
+				require.Empty(t, logs)
+			}
+			require.Equal(t, initial-want, wallet.Quota)
+			require.Equal(t, want, wallet.UsedQuota)
+			require.Equal(t, initial-want, afterKey.RemainQuota)
+			require.Equal(t, want, afterKey.UsedQuota)
+			t.Logf("attempts=%v predebit=%d net=%d refund=%d additional_debit=%d wallet=%d key_remaining=%d key_used=%d consume_logs=%d", attempts, held, want, max(held-want, 0), max(want-held, 0), wallet.Quota, afterKey.RemainQuota, afterKey.UsedQuota, len(logs))
+		})
+	}
+}
+
 func TestClosedCustomerLoop(t *testing.T) {
 	oldDB, oldLog := model.DB, model.LOG_DB
 	t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLog })
