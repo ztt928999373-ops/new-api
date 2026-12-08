@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   qualification:
-    if: github.repository == 'ztt928999373-ops/new-api' && github.ref == 'refs/heads/product/v1'
+    if: github.run_attempt == '1' && github.repository == 'ztt928999373-ops/new-api' && github.ref == 'refs/heads/product/v1'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -46,6 +46,7 @@ jobs:
               core.setFailed('D2 发布资格不满足；请核对当前产品 SHA、安全回归成功及人工审批环境。');
             }
   publish:
+    if: github.run_attempt == '1'
     needs: qualification
     environment:
       name: d2-ghcr-release
@@ -57,87 +58,62 @@ jobs:
       packages: write
     env:
       RELEASE_SHA: ${{ needs.qualification.outputs.sha }}
-      RELEASE_IMAGE: ghcr.io/ztt928999373-ops/suanjie-api:sha-${{ needs.qualification.outputs.sha }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
           ref: ${{ needs.qualification.outputs.sha }}
           persist-credentials: false
-      - name: 人工批准后重新核对资格和不可覆盖标签
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea9
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        with:
-          retries: 0
-          script: |
-            try {
-              const release = require('./.github/automation/ghcr-release.cjs');
-              await release.releaseGate({github, context, sha: process.env.RELEASE_SHA});
-              await release.assertTagAbsent({sha: process.env.RELEASE_SHA, actor: context.actor, token: process.env.GHCR_TOKEN});
-            } catch {
-              core.setFailed('D2 发布停止：资格已变化、标签已存在或 GHCR 权限/访问失败；不会覆盖已有标签。');
-            }
       - name: 配置隔离 BuildKit 构建器
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c
-      - name: 构建并校验元数据和许可证（不推送）
+      - name: 导出最终 OCI 制品并锁定摘要（无 Registry 登录或写入）
+        id: artifact
         env:
           D2_LOCAL_EVIDENCE: ${{ runner.temp }}/d2-local
-        run: |
-          bash .github/automation/ghcr-build-local.sh
-      - name: 推送前再次核对全部检查及旧标签
+        run: bash .github/automation/ghcr-build-local.sh
+      - name: 人工批准后再次核对发布资格
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea9
-        env:
-          GHCR_TOKEN: ${{ github.token }}
         with:
           retries: 0
           script: |
             try {
               const release = require('./.github/automation/ghcr-release.cjs');
               await release.releaseGate({github, context, sha: process.env.RELEASE_SHA});
-              await release.assertTagAbsent({sha: process.env.RELEASE_SHA, actor: context.actor, token: process.env.GHCR_TOKEN});
             } catch {
               core.setFailed('D2 推送前检查失败，不执行推送。');
             }
-      - name: 仅登录自有 GHCR
-        id: login
-        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: 仅按 Digest 推送（不创建或覆盖任何标签）
+      - name: 重新验证锁定制品，仅按 Digest 传输原始字节
         id: push
         continue-on-error: true
-        run: |
-          set -euo pipefail
-          node -e 'const d=require(process.env.RUNNER_TEMP+"/d2-local/digest.json"); if (!/^sha256:[0-9a-f]{64}$/.test(d.configDigest)) process.exit(1)'
-          printf attempted > /tmp/d2-push-attempted
-          docker buildx build --platform linux/amd64 --provenance=false \
-            --build-arg "SOURCE_REVISION=$RELEASE_SHA" \
-            --label "org.opencontainers.image.revision=$RELEASE_SHA" \
-            --label "org.opencontainers.image.version=sha-$RELEASE_SHA" \
-            --label 'org.opencontainers.image.source=https://github.com/ztt928999373-ops/new-api' \
-            --label 'org.opencontainers.image.licenses=AGPL-3.0-only' \
-            --output 'type=image,name=ghcr.io/ztt928999373-ops/suanjie-api,push-by-digest=true,push=true' \
-            --metadata-file /tmp/d2-pushed.json .
+        env:
+          D2_LOCAL_EVIDENCE: ${{ runner.temp }}/d2-local
+          D2_ARCHIVE_DIGEST: ${{ steps.artifact.outputs.archiveDigest }}
+          D2_MANIFEST_DIGEST: ${{ steps.artifact.outputs.manifestDigest }}
+          D2_CONFIG_DIGEST: ${{ steps.artifact.outputs.configDigest }}
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: python3 .github/automation/ghcr-oci-release.py publish "$D2_LOCAL_EVIDENCE" "$RELEASE_SHA"
       - name: 始终记录发布状态并从 Registry 验证 Digest
         if: always()
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea9
         env:
           GHCR_TOKEN: ${{ github.token }}
           PUSH_OUTCOME: ${{ steps.push.outcome }}
+          D2_ARCHIVE_DIGEST: ${{ steps.artifact.outputs.archiveDigest }}
+          D2_MANIFEST_DIGEST: ${{ steps.artifact.outputs.manifestDigest }}
+          D2_CONFIG_DIGEST: ${{ steps.artifact.outputs.configDigest }}
         with:
           retries: 0
           script: |
             const fs = require('node:fs');
             const release = require('./.github/automation/ghcr-release.cjs');
-            const attempted = fs.existsSync('/tmp/d2-push-attempted');
+            const attempted = fs.existsSync(`${process.env.RUNNER_TEMP}/d2-local/push-attempted`);
             const pushSucceeded = process.env.PUSH_OUTCOME === 'success';
             let verified = false, reference = '';
             if (attempted) {
               try {
-                const digest = JSON.parse(fs.readFileSync('/tmp/d2-pushed.json', 'utf8'))['containerimage.digest'];
-                const configDigest = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/d2-local/digest.json`, 'utf8')).configDigest;
+                const digest = process.env.D2_MANIFEST_DIGEST;
+                const configDigest = process.env.D2_CONFIG_DIGEST;
+                if (fs.readFileSync(`${process.env.RUNNER_TEMP}/d2-local/push-attempted`, 'ascii').trim() !== digest) throw Error('D2_TRANSFER_MARKER_MISMATCH');
                 reference = await release.verifyRemoteDigest({sha: process.env.RELEASE_SHA, digest, configDigest, actor: context.actor, token: process.env.GHCR_TOKEN});
                 verified = true;
               } catch {
@@ -145,8 +121,9 @@ jobs:
               }
             }
             const state = release.publicationState({attempted, pushSucceeded, verified});
-            await core.summary.addRaw(`## D2 发布状态\n源码：${process.env.RELEASE_SHA}\n状态：${state}\n${reference}\n不创建版本标签，不部署。未知或验证失败需人工查询，不可盲目重试。`).write();
+            const identity = ['ARCHIVE', 'MANIFEST', 'CONFIG'].map(kind => {
+              const value = process.env[`D2_${kind}_DIGEST`];
+              return `${kind}: ${/^sha256:[a-f0-9]{64}$/.test(value || '') ? value : '未验证'}`;
+            }).join('\n');
+            await core.summary.addRaw(`## D2 发布状态\n源码：${process.env.RELEASE_SHA}\n状态：${state}\n${identity}\n${reference}\n不创建版本标签，不部署。未知或验证失败需人工查询，不可盲目重试。`).write();
             if ((attempted && (!verified || !pushSucceeded)) || ['failure', 'cancelled'].includes(process.env.PUSH_OUTCOME)) core.setFailed('D2 发布未完成确认；请依据上述状态核实 Registry，不能认定未发布。');
-      - name: 清除临时 registry 登录
-        if: always() && steps.login.outcome == 'success'
-        run: docker logout ghcr.io

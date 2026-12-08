@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch, MagicMock
 
 import d2_container_acceptance as d2
-from ghcr_local_digest import read_image_archive
+from ghcr_local_digest import OCI_CONFIG, OCI_MANIFEST, read_image_archive
 import tarfile
 
 
@@ -44,8 +44,10 @@ class Guards(unittest.TestCase):
 
         config = blob({'os': 'linux', 'architecture': 'amd64', 'config': {'Entrypoint': ['/new-api']}})
         config_hash = digest(config)
-        manifest = blob({'schemaVersion': 2, 'config': {'digest': config_hash}})
+        manifest = blob({'schemaVersion': 2, 'config': {'digest': config_hash, 'size': len(config),
+                                                        'mediaType': OCI_CONFIG}})
         manifest_hash = digest(manifest)
+        descriptor = {'digest': manifest_hash, 'size': len(manifest), 'mediaType': OCI_MANIFEST}
         other = 'sha256:' + '0' * 64
         for case, oci, metadata_config, expected in (
             ('classic', False, config_hash, None),
@@ -54,22 +56,30 @@ class Guards(unittest.TestCase):
             ('tampered-config', False, config_hash, 'D2_LOCAL_BLOB_HASH_MISMATCH'),
             ('wrong-id', False, config_hash, 'D2_LOCAL_IMAGE_ID_INVALID'),
             ('missing-manifest', True, None, 'D2_LOCAL_ARCHIVE_ENTRY_INVALID'),
+            ('missing-inspect-descriptor-export-conflict', True, None, 'D2_LOCAL_EXPORT_MANIFEST_MISMATCH'),
+            ('wrong-inspect-descriptor', True, None, 'D2_LOCAL_INSPECT_DESCRIPTOR_MISMATCH'),
+            ('wrong-export-descriptor', True, None, 'D2_LOCAL_EXPORT_DESCRIPTOR_MISMATCH'),
+            ('classic-missing-config-metadata', False, None, 'D2_LOCAL_EXPORT_CONFIG_REQUIRED'),
         ):
             with self.subTest(case=case):
                 path = ('blobs/sha256/' + config_hash[7:]) if oci else config_hash[7:] + '.json'
                 files = {'manifest.json': blob([{'Config': path}]), path: config}
                 if oci:
-                    files['index.json'] = blob({'schemaVersion': 2, 'manifests': [{'digest': manifest_hash}]})
+                    files['index.json'] = blob({'schemaVersion': 2, 'manifests': [descriptor]})
                     files['blobs/sha256/' + manifest_hash[7:]] = manifest
                 if case == 'tampered-config':
                     files[path] += b' '
                 if case == 'missing-manifest':
                     del files['blobs/sha256/' + manifest_hash[7:]]
-                metadata = {'containerimage.digest': manifest_hash}
+                metadata = {'containerimage.digest': other if case == 'missing-inspect-descriptor-export-conflict' else manifest_hash}
+                if case == 'wrong-export-descriptor':
+                    metadata['containerimage.descriptor'] = {**descriptor, 'digest': other}
                 if metadata_config is not None:
                     metadata['containerimage.config.digest'] = metadata_config
                 image = {'Id': other if case == 'wrong-id' else manifest_hash if oci else config_hash,
                          'Config': {'Entrypoint': ['/new-api']}}
+                if case == 'wrong-inspect-descriptor':
+                    image['Descriptor'] = {**descriptor, 'digest': other}
                 stream = io.BytesIO()
                 with tarfile.open(fileobj=stream, mode='w') as archive:
                     for key, raw in files.items():

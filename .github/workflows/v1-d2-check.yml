@@ -4,7 +4,7 @@ on:
     branches: [product/v1]
   pull_request:
     branches: [product/v1]
-    paths: ['.github/automation/ghcr-*', '.github/automation/ghcr_local_digest.py', '.github/automation/*d2_container_acceptance.py', '.github/workflows/v1-d2-*.yml', 'deploy/d2/**', '**/go.mod', '**/go.sum']
+    paths: ['.github/automation/ghcr-*', '.github/automation/ghcr_local_digest.py', '.github/automation/*d2_container_acceptance.py', '.github/automation/test_ghcr_oci_release.py', '.github/workflows/v1-d2-*.yml', 'deploy/d2/**', '**/go.mod', '**/go.sum']
 permissions:
   contents: read
 jobs:
@@ -19,6 +19,8 @@ jobs:
       - run: git rev-parse HEAD
       - name: D2 隔离验收离线回归（不拉取或启动镜像）
         run: python3 -m unittest discover -s .github/automation -p 'test_d2_container_acceptance.py'
+      - name: OCI digest and transfer regression (local Mock Registry only)
+        run: python3 -m unittest discover -s .github/automation -p 'test_ghcr_oci_release.py' -v
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version: '1.4.4'
@@ -26,10 +28,9 @@ jobs:
       - run: node --test .github/automation/ghcr-release.test.cjs
       - name: Use the release Buildx setup (no Registry write)
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c
-      - name: Verify loaded-image digests on the release runner (no push)
+      - name: Verify final OCI artifact on the release runner (no push)
         env:
           RELEASE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          RELEASE_IMAGE: suanjie-d2-no-push:sha-${{ github.event.pull_request.head.sha || github.sha }}
           D2_LOCAL_EVIDENCE: ${{ runner.temp }}/d2-local
         run: |
           set -euo pipefail
@@ -38,4 +39,8 @@ jobs:
           docker buildx inspect --bootstrap
           docker info --format 'Storage driver={{.Driver}} DriverStatus={{json .DriverStatus}}'
           bash .github/automation/ghcr-build-local.sh
-          cat "$D2_LOCAL_EVIDENCE/digest.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Transfer the verified final OCI bytes to an in-process Mock Registry
+        env:
+          RELEASE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          D2_TEST_ARTIFACT: ${{ runner.temp }}/d2-local
+        run: python3 -m unittest discover -s .github/automation -p 'test_ghcr_oci_release.py' -k exported_artifact -v

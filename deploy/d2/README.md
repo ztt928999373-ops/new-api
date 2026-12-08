@@ -4,7 +4,7 @@
 
 旧流程：手动 SHA → 仅安全回归 → 环境人工审批 → 构建校验 → 标签 HEAD → 推送标签 → 从终端日志提取 Digest。
 
-新流程：手动完整 SHA → 当前提交 D2 测试 → 三类同 SHA push CI 与全部必需 Job 成功 → 环境人工审批 → 再检查 → 不推送构建/元数据/许可证校验 → 推送前再次检查 → 仅按 Digest 推送、不写标签 → Registry 清单/配置/源码身份验证 → 明确发布状态。
+新流程：手动完整 SHA → 当前提交 D2 测试 → 三类同 SHA push CI 与全部必需 Job 成功 → 环境人工审批 → 无推送导出最终 OCI 制品并校验/锁定 → 重新检查资格 → 重新验证制品锁 → 认证与标签只读检查 → 仅按 Digest 原样传输、不写标签 → Registry 清单/配置/源码身份验证 → 明确发布状态。
 
 原有根 Dockerfile、D1 Compose、业务、数据库、Secrets、主管与 U1 均不改变。仅为可靠地产生主线同 SHA 证据，通用 CI 和 D2 专项增加 product/v1 push 触发；不使用旧 PR SHA、旧 merge ref 或本机成功冒充主线 GitHub 成功。
 
@@ -28,17 +28,20 @@ GITHUB_TOKEN 是唯一写入凭据，无 PAT、长期密钥或 id-token。测试
 
 目标固定 `ghcr.io/ztt928999373-ops/suanjie-api`。GitHub 官方 Container registry 文档说明按 Digest 拉取，但未找到可作为当前仓库原子不可变标签保证的设置。因此不依赖“先 HEAD 再写标签”的竞态窗口。
 
-本机制使用 BuildKit 官方 `push-by-digest=true` 的 unnamed image 推送，不创建/修改 `sha-...`、latest 或其他标签。原 sha-完整SHA 标签如已存在仍拒绝；检查后若其他写入者创建该标签，本流程也不会覆盖它，因为从不写标签。完整源码 SHA 保存在 OCI revision/version 与发布记录，正式版本引用为 `仓库@sha256:...`。
+本机制使用 OCI Distribution API（Manifest PUT 的引用是已校验 Digest，不是标签），不创建/修改 `sha-...`、latest 或其他标签。原 sha-完整SHA 标签如已存在仍拒绝；检查后若其他写入者创建该标签，本流程也不会覆盖它，因为从不写标签。完整源码 SHA 保存在 OCI revision/version 与发布记录，正式版本引用为 `仓库@sha256:...`。
 
 官方依据：
 - https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry
-- https://github.com/moby/buildkit#imageregistry
+- https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-manifests
+- https://docs.docker.com/build/exporters/oci-docker/
 
-镜像先用同一隔离 BuildKit builder --load 校验，再利用同 builder 缓存进行 Digest 导出推送，不重复编译应用。关闭 provenance 生成额外索引，首批只发布 Linux amd64 单镜像清单。推送前从本地 Docker 归档的配置原始字节计算 Config Digest；如果 Buildx `--metadata-file` 提供 `containerimage.config.digest`，两者必须一致。不能从 `image inspect .Id` 推断 Config Digest。CI 与正式发布复用同一无推送验证入口，识别失败时在登录前停止。推送后的清单 config.digest 必须等于推送前预先校验的 Config Digest，配置内容哈希、source/revision/version/license/架构/入口也必须匹配；不以 exporter 报出的字符串单独认定成功。
+CI 与正式发布使用同一 Ubuntu runner 标签、Buildx setup action 和无推送构建入口。固定 SHA 的 `git archive` 作构建上下文；Buildx 单次导出 `linux/amd64` OCI TAR，禁用 provenance 与 SBOM 附加对象。验证单一 Manifest、Config 和每层原始字节 SHA256、长度、媒体类型、平台、diff IDs、Buildx metadata 及层中最终有效许可证。用 GitHub step outputs 锁定 TAR、Manifest 和 Config 的摘要。发布步骤再次读取核对锁，再对同一份内存不可变字节做校验和传输；无第二次构建、Docker 登录凭据文件、格式转换或重新压缩。Registry 认证与写入不发生在验证之前。
+
+传输仅用 runner 自带 Python 标准库，不下载新的传输工具。Blobs 按摘要 HEAD，并在不存在时使用 Distribution POST/PUT 原样上传；仅允许同源的受限上传路径，禁止跳转和自动重试。已锁定 Manifest 以原始字节按摘要上传。存储后端的 Docker inspect ID、Docker save Manifest、Buildx 最终 OCI Manifest 和 Registry 实际返回 Manifest 不可混用；历史验收仍核对固定 RepoDigest 和归档中实际 Config 的 SHA256。
 
 ## Digest 验证和状态
 
-读取 exporter metadata 的 containerimage.digest，拒绝缺失或非法格式；从固定 GHCR 地址按该 Digest GET 清单，计算原始字节 SHA256，再获取 config blob 并核对哈希和源码身份。单响应上限 1 MiB，Registry 请求、存储跳转和响应流共用一个 15 秒截止时间。Manifest 禁止任何跳转；仅 Config blob 的 307 允许一次 HTTPS 跳转到精确主机 `pkg-containers.githubusercontent.com`（禁止自定义端口、用户信息、片段及二次跳转）。存储请求使用全新请求头和 `credentials: omit`，不转发 Registry/GitHub Token 或其他认证信息。失败仅记录 `D2_*` 安全码，不输出签名 URL、Token、Registry 正文或原始异常。
+读取预检锁定且在上传前复核的 Manifest 和 Config 摘要；从固定 GHCR 地址按 Manifest Digest GET 清单，计算原始字节 SHA256，再获取 config blob 并核对哈希和源码身份。单响应上限 1 MiB，Registry 请求、存储跳转和响应流共用一个 15 秒截止时间。Manifest 禁止任何跳转；仅 Config blob 的 307 允许一次 HTTPS 跳转到精确主机 `pkg-containers.githubusercontent.com`（禁止自定义端口、用户信息、片段及二次跳转）。存储请求使用全新请求头和 `credentials: omit`，不转发 Registry/GitHub Token 或其他认证信息。失败仅记录 `D2_*` 安全码，不输出签名 URL、Token、Registry 正文或原始异常。
 
 状态区分：
 
@@ -49,7 +52,7 @@ GITHUB_TOKEN 是唯一写入凭据，无 PAT、长期密钥或 id-token。测试
 | 推送状态未知 | 已开始尝试但命令失败/取消/网络中断或无法取得证据；停止并核查 |
 | Registry 已验证发布 | 原始清单哈希、配置及源码 SHA 匹配；仍不代表已部署 |
 
-命令失败但 Registry 可验证时如实记录存在，同时让任务失败，等待人工确认。always() 尽力记录状态；若整个 runner 在推送中被终止而没有报告，也必须按未知处理，不能认为没有镜像。
+命令失败但 Registry 可验证时如实记录存在，同时让任务失败，等待人工确认。禁止 Actions rerun 发布 job；若需新建手动运行，先只读核查已知摘要/部分写入和故障原因，再单独批准。always() 尽力记录状态；若整个 runner 在推送中被终止而没有报告，也必须按未知处理，不能认为没有镜像。
 
 ## 发布及恢复步骤
 
@@ -62,7 +65,7 @@ GITHUB_TOKEN 是唯一写入凭据，无 PAT、长期密钥或 id-token。测试
 
 ## 本轮验证及边界
 
-仅进行 Node Mock、Bun YAML/工作流契约、actionlint、脚本语法及 diff 检查。所有 CI 证据按精确提交区分；真实 GHCR 认证、无标签导出、远端 Digest 联调未执行，不声称端到端发布成功。首次真实发布须用户明确批准，不在本批范围。
+B2 增加 OCI 异常/锁定/传输回归、实际 Buildx 无推送制品验收及 loopback Mock Registry 原始字节回读。Mock 不替代真实 GHCR 能力验证；本批禁止 GHCR 认证、写入及部署，首次正式发布仍需所有者授权。
 
 未来人工发布仍消耗 Actions/Registry 配额；无付费 AI、服务器购买或 C2。上游 apt 内容可变，不保证字节级可重现；以 Registry 固定 Digest 为准。既有 AGPL/NOTICE/第三方清单原样保留，完整传递依赖审计另行进行。
 
