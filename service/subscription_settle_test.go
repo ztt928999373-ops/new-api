@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -17,19 +18,82 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func setupSubscriptionSettleTables(t *testing.T) {
 	t.Helper()
+	setupSubscriptionSettlementDatabase(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.Task{},
+		&model.User{},
+		&model.Token{},
+		&model.Log{},
+		&model.Channel{},
+		&model.Midjourney{},
+		&model.TopUp{},
+		&model.UserSubscription{},
+		&model.SystemTask{},
+		&model.SystemTaskLock{},
+		&model.SubscriptionPlan{},
+		&model.SubscriptionPreConsumeRecord{},
+	))
+	versionSQL := "SELECT VERSION()"
+	if model.DB.Dialector.Name() == "sqlite" {
+		versionSQL = "SELECT sqlite_version()"
+	}
+	var engineVersion string
+	require.NoError(t, model.DB.Raw(versionSQL).Scan(&engineVersion).Error)
+	t.Logf("subscription settlement database=%s version=%s", model.DB.Dialector.Name(), engineVersion)
 	truncate(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
 	t.Cleanup(func() {
 		model.DB.Exec("DELETE FROM subscription_pre_consume_records")
 		model.DB.Exec("DELETE FROM subscription_plans")
-		_ = model.PurgeSubscriptionPlanCache()
 	})
 }
 
+func setupSubscriptionSettlementDatabase(t *testing.T) {
+	t.Helper()
+	database := os.Getenv("SYNTHETIC_SUBSCRIPTION_DATABASE")
+	if database == "" || database == string(common.DatabaseTypeSQLite) {
+		return
+	}
+
+	var dialector gorm.Dialector
+	var databaseType common.DatabaseType
+	switch database {
+	case string(common.DatabaseTypeMySQL):
+		dsn := os.Getenv("TEST_MYSQL_DSN")
+		require.NotEmpty(t, dsn, "TEST_MYSQL_DSN is required for the MySQL subscription settlement regression")
+		dialector = mysql.Open(dsn)
+		databaseType = common.DatabaseTypeMySQL
+	case string(common.DatabaseTypePostgreSQL):
+		dsn := os.Getenv("TEST_POSTGRES_DSN")
+		require.NotEmpty(t, dsn, "TEST_POSTGRES_DSN is required for the PostgreSQL subscription settlement regression")
+		dialector = postgres.Open(dsn)
+		databaseType = common.DatabaseTypePostgreSQL
+	default:
+		require.FailNow(t, "unsupported SYNTHETIC_SUBSCRIPTION_DATABASE", database)
+	}
+
+	db, err := gorm.Open(dialector, &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(databaseType, databaseType)
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetDatabaseTypes(previousMainType, previousLogType)
+		_ = sqlDB.Close()
+	})
+}
 func seedSubscriptionPlanAndInstance(t *testing.T, userID int, total int64, used int64, allowWalletOverflow bool, endOffset time.Duration) *model.UserSubscription {
 	t.Helper()
 	plan := &model.SubscriptionPlan{
@@ -42,6 +106,7 @@ func seedSubscriptionPlanAndInstance(t *testing.T, userID int, total int64, used
 		Enabled:             true,
 	}
 	require.NoError(t, model.DB.Create(plan).Error)
+	t.Cleanup(func() { model.InvalidateSubscriptionPlanCache(plan.Id) })
 
 	now := model.GetDBTimestamp()
 	sub := &model.UserSubscription{

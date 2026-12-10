@@ -103,6 +103,15 @@ jobs:
           go test -json -race -count=1 ./router -run '^(TestUpstreamBudget|TestSupplierCost|TestAggregateCostPublication|TestMockCost|TestMergedMockCost)' > "$RUNNER_TEMP/v1-security/costs-routing.jsonl"
           go test -json -race -count=1 ./service -run '^(TestReadOnlyCostSnapshot|TestMockHTTP)' > "$RUNNER_TEMP/v1-security/http-snapshot.jsonl"
           go test -json -count=1 ./internal/localops > "$RUNNER_TEMP/v1-security/localops.jsonl"
+      - name: Subscription settlement regression (SQLite, MySQL, PostgreSQL)
+        env:
+          TEST_MYSQL_DSN: root:synthetic-test-only@tcp(127.0.0.1:23316)/credential_test?parseTime=true
+          TEST_POSTGRES_DSN: postgres://postgres:synthetic-test-only@127.0.0.1:25436/credential_test?sslmode=disable
+        run: |
+          mkdir -p "$RUNNER_TEMP/v1-security"
+          for database in sqlite mysql postgres; do
+            SYNTHETIC_SUBSCRIPTION_DATABASE="$database" go test -json -race -count=1 ./service -run '^(TestSettleUserSubscriptionDelta|TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects|TestPostConsumeQuotaRejectsSubscriptionOverrun|TestRecalculateTaskQuota_SubscriptionOverrunCapsPlan)$' > "$RUNNER_TEMP/v1-security/subscription-settlement-$database.jsonl"
+          done
       - name: Synthetic hot lookup comparison
         run: |
           go test -run '^$' -bench '^BenchmarkTokenHotLookup$' -benchtime=1s -count=3 -cpu=1,2 -benchmem ./model > "$RUNNER_TEMP/v1-security/token-auth-benchmark.txt"
