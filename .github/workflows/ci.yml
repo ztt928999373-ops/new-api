@@ -4,7 +4,7 @@ on:
   push:
     branches: [product/v1]
   pull_request:
-    types: [opened, synchronize, closed]
+    types: [opened, synchronize, closed, reopened, ready_for_review]
 
 permissions:
   contents: read

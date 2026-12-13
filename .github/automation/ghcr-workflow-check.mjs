@@ -1,47 +1,57 @@
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
-import {createRequire} from 'node:module';
+import {readFileSync, mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 const load = name => Bun.YAML.parse(readFileSync(`.github/workflows/${name}`, 'utf8'));
 const workflow = load('v1-d2-ghcr.yml');
+const {qualification, publish, verify} = workflow.jobs;
 assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
-assert.equal(workflow.jobs.publish.environment.name, 'd2-ghcr-release');
-assert.equal(workflow.jobs.publish.needs, 'qualification');
-assert.equal(workflow.jobs.publish.permissions.packages, 'write');
-assert.equal(workflow.jobs.qualification.permissions.packages, undefined);
+assert.match(qualification.if, /refs\/heads\/product\/v1/);
+for (const job of [qualification, publish, verify]) assert.match(job.if, /github\.run_attempt == '1'/);
+assert.equal(publish.environment.name, 'd2-ghcr-release');
+assert.equal(publish.needs, 'qualification');
+assert.equal(publish.permissions.packages, 'write');
+assert.equal(qualification.permissions.packages, undefined);
 assert.equal(workflow.permissions.packages, undefined);
-const steps = workflow.jobs.publish.steps;
-const push = steps.find(step => step.id === 'push');
-assert.match(push.run, /push-by-digest=true/);
-assert.doesNotMatch(push.run, /docker push|--tag|--tags| -t /);
-assert.match(push.run, /name=ghcr\.io\/ztt928999373-ops\/suanjie-api,/);
-assert.equal(steps.find(step => step.name?.includes('始终记录')).if, 'always()');
-assert.match(steps.find(step => step.name?.includes('始终记录')).with.script, /core\.setFailed/);
+assert.equal(verify.permissions.packages, 'read');
+assert.deepEqual(verify.needs, ['qualification', 'publish']);
+const build = './.github/actions/d2-oci-build';
+assert.equal(qualification.steps.filter(s => s.uses === build).length, 1);
+assert.ok(publish.steps.every(s => !s.uses?.includes('buildx') && !/docker buildx build/.test(s.run ?? '')));
+assert.match(publish.steps.find(s => s.id === 'push').run, /transfer-release-oci\.sh copy ghcr/);
+assert.match(verify.steps.find(s => s.id === 'readback').run, /transfer-release-oci\.sh readback ghcr/);
+const transfer = readFileSync('deploy/d2/transfer-release-oci.sh', 'utf8');
+assert.match(transfer, /docker:\/\/ghcr\.io\/ztt928999373-ops\/suanjie-api@\$manifest/);
+assert.match(transfer, /skopeo copy --preserve-digests --retry-times 0/);
 for (const name of ['ci.yml', 'v1-d2-check.yml', 'v1-security.yml']) {
   assert.deepEqual(load(name).on.push.branches, ['product/v1']);
 }
-assert.equal(load('v1-d2-check.yml').permissions.packages, undefined);
-// Execute the actual final-report script without credentials, filesystem state
-// or Registry access. This catches step-level failure swallowing, not just the
-// publicationState helper's classification.
-const requireLocal = createRequire(import.meta.url);
-const release = requireLocal('./ghcr-release.cjs');
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const report = new AsyncFunction('require', 'process', 'core', 'context', steps.find(step => step.name?.includes('始终记录')).with.script);
-for (const [attempted, outcome, state, failed] of [
-  [false, 'skipped', '未执行推送', false],
-  [false, 'failure', '未执行推送', true],
-  [true, 'success', '推送命令成功但 Digest 未验证', true],
-  [true, 'failure', '推送状态未知', true],
-  [true, 'cancelled', '推送状态未知', true],
-]) {
-  let summary = '', didFail = false;
-  const mockRequire = name => name === 'node:fs'
-    ? {existsSync: () => attempted, readFileSync: () => {throw Error('synthetic missing digest');}}
-    : release;
-  await report(mockRequire, {env: {RELEASE_SHA: 'a'.repeat(40), PUSH_OUTCOME: outcome}}, {
-    summary: {addRaw(s) {summary += s;return this;}, async write() {}},
-    setFailed() {didFail = true;},
-  }, {actor: 'synthetic'});
-  assert.ok(summary.includes(state));assert.equal(didFail, failed);
+const check = load('v1-d2-check.yml');
+assert.equal(check.permissions.packages, undefined);
+assert.ok(check.jobs.test.steps.some(s => s.uses === build));
+const report = verify.steps.find(s => s.name === '记录 Registry 验收状态');
+assert.equal(report.if, 'always()');
+const scratch = mkdtempSync(join(tmpdir(), 'd2-report-'));
+try {
+  for (const [push, read, state] of [
+    ['success', 'success', 'REGISTRY_VERIFIED'],
+    ['success', 'failure', 'AWAITING_REGISTRY_VERIFICATION'],
+    ['failure', 'success', 'REGISTRY_VERIFIED'],
+    ['failure', 'failure', 'UNKNOWN'],
+    ['cancelled', 'skipped', 'UNKNOWN'],
+    ['', 'failure', 'UNKNOWN'],
+    ['success', '', 'AWAITING_REGISTRY_VERIFICATION'],
+  ]) {
+    const summary = join(scratch, 'summary');
+    const result = Bun.spawnSync([process.env.D2_TEST_BASH || 'bash', '-ec', report.run], {env: {
+      ...process.env, GITHUB_STEP_SUMMARY: summary, RELEASE_SHA: 'a'.repeat(40),
+      OCI_MANIFEST: `sha256:${'b'.repeat(64)}`, TRANSFER_OUTCOME: push, READBACK_OUTCOME: read,
+    }});
+    assert.equal(result.exitCode, read === 'success' ? 0 : 1, result.stderr.toString());
+    assert.ok(readFileSync(summary, 'utf8').includes(`## D2 发布状态 ${state}\n`));
+    rmSync(summary);
+  }
+} finally {
+  rmSync(scratch, {recursive: true, force: true});
 }
-console.log('YAML、手动触发、审批绑定、最小权限、无标签推送及三类同 SHA 检查生产端结构验证通过。');
+console.log('D2 工作流审批、权限、单次构建、Digest 传输及 7 个实际状态汇报用例通过。');
