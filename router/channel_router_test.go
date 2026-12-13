@@ -394,3 +394,124 @@ func TestF1DisabledSelectorsAndRetries(t *testing.T) {
 		}
 	}
 }
+
+func TestManagedChannelConfigurationUpdateAndOperationGuards(t *testing.T) {
+	oldType := common.MainDatabaseType()
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() { common.SetMainDatabaseType(oldType) })
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMemory, oldMaster, oldSecret, oldRedis := common.MemoryCacheEnabled, common.IsMasterNode, common.SessionSecret, common.RedisEnabled
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "managed-channel-update.db")), &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() {
+		require.NoError(t, sqlDB.Close())
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.MemoryCacheEnabled, common.IsMasterNode, common.SessionSecret, common.RedisEnabled = oldMemory, oldMaster, oldSecret, oldRedis
+	})
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.AuditLog{}, &model.Channel{}, &model.Ability{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	model.DB, model.LOG_DB = db, db
+	common.MemoryCacheEnabled, common.IsMasterNode, common.SessionSecret, common.RedisEnabled = false, true, "synthetic-managed-channel-session", false
+	require.NoError(t, authz.Init(db))
+	for _, user := range []model.User{
+		{Username: "managed-update-root", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1, Group: "default", AffCode: "managed-update-root"},
+		{Username: "managed-update-admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AuthVersion: 1, Group: "default", AffCode: "managed-update-admin"},
+	} {
+		require.NoError(t, db.Create(&user).Error)
+	}
+	var admin model.User
+	require.NoError(t, db.Where("username = ?", "managed-update-admin").First(&admin).Error)
+	require.NoError(t, authz.SetUserPermissions(admin.Id, authz.PermissionsMap{
+		authz.ResourceChannel: {
+			authz.ActionWrite:          true,
+			authz.ActionSecretView:     true,
+			authz.ActionSensitiveWrite: false,
+		},
+	}))
+	baseURL := "https://bailian.example"
+	channel := model.Channel{Name: "synthetic-managed-bailian", Type: constant.ChannelTypeAli, CredentialRef: "synthetic-credential-reference", Status: common.ChannelStatusManuallyDisabled, CreatedTime: 123456, Group: "default", Models: "qwen4-max", BaseURL: &baseURL}
+	require.NoError(t, db.Create(&channel).Error)
+
+	engine := gin.New()
+	channelRoute := engine.Group("/api/channel")
+	channelRoute.PUT("/", func(c *gin.Context) {
+		c.Set("id", 1)
+		c.Set("role", common.RoleRootUser)
+		if c.GetHeader("X-Test-User-ID") == "admin" {
+			c.Set("id", admin.Id)
+			c.Set("role", common.RoleAdminUser)
+		}
+	}, rejectUnsupportedManagedChannelOperation, controller.UpdateChannel)
+	channelRoute.DELETE("/:id", rejectUnsupportedManagedChannelOperation, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	request := func(role, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/api/channel/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Test-User-ID", role)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		return w
+	}
+
+	t.Run("base URL update preserves credential binding and disabled state", func(t *testing.T) {
+		w := request("root", fmt.Sprintf(`{"id":%d,"name":"synthetic-managed-bailian","type":%d,"base_url":"https://bailian-updated.example","openai_organization":"","models":"qwen4-max","group":"default","model_mapping":"","priority":0,"weight":0,"test_model":"","auto_ban":1,"status_code_mapping":"","tag":"","remark":"","setting":"{}","param_override":"","header_override":"","settings":"{}","other":"","sensitive_fields_redacted":false}`, channel.Id, constant.ChannelTypeAli))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), `"success":true`)
+		var stored model.Channel
+		require.NoError(t, db.First(&stored, channel.Id).Error)
+		require.Equal(t, "https://bailian-updated.example", stored.GetBaseURL())
+		require.Equal(t, channel.CredentialRef, stored.CredentialRef)
+		require.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status)
+	})
+	t.Run("case variant cannot change managed channel status", func(t *testing.T) {
+		w := request("root", fmt.Sprintf(`{"id":%d,"Status":1}`, channel.Id))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Contains(t, w.Body.String(), `"success":false`)
+		var stored model.Channel
+		require.NoError(t, db.First(&stored, channel.Id).Error)
+		assert.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status)
+		assert.Equal(t, "https://bailian-updated.example", stored.GetBaseURL())
+	})
+	t.Run("case variant cannot change server managed timestamps", func(t *testing.T) {
+		w := request("root", fmt.Sprintf(`{"id":%d,"Created_Time":999999}`, channel.Id))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Contains(t, w.Body.String(), `"success":true`)
+		var stored model.Channel
+		require.NoError(t, db.First(&stored, channel.Id).Error)
+		assert.EqualValues(t, 123456, stored.CreatedTime)
+	})
+	t.Run("sensitive write permission is still required", func(t *testing.T) {
+		w := request("admin", fmt.Sprintf(`{"id":%d,"base_url":"https://unauthorized.example","sensitive_fields_redacted":false}`, channel.Id))
+		require.Contains(t, w.Body.String(), `"success":false`)
+		var stored model.Channel
+		require.NoError(t, db.First(&stored, channel.Id).Error)
+		require.Equal(t, "https://bailian-updated.example", stored.GetBaseURL())
+	})
+	t.Run("plaintext key replacement is still rejected", func(t *testing.T) {
+		w := request("root", fmt.Sprintf(`{"id":%d,"key":"synthetic-plaintext-key","sensitive_fields_redacted":false}`, channel.Id))
+		require.Contains(t, w.Body.String(), `"success":false`)
+		require.NotContains(t, w.Body.String(), "synthetic-plaintext-key")
+		var stored model.Channel
+		require.NoError(t, db.First(&stored, channel.Id).Error)
+		require.Empty(t, stored.Key)
+		require.Equal(t, channel.CredentialRef, stored.CredentialRef)
+	})
+	t.Run("managed provider type cannot be changed through configuration update", func(t *testing.T) {
+		w := request("root", fmt.Sprintf(`{"id":%d,"type":1,"sensitive_fields_redacted":false}`, channel.Id))
+		require.Contains(t, w.Body.String(), `"success":false`)
+		var stored model.Channel
+		require.NoError(t, db.First(&stored, channel.Id).Error)
+		require.Equal(t, constant.ChannelTypeAli, stored.Type)
+	})
+	t.Run("managed channel deletion remains unsupported", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/channel/%d", channel.Id), nil)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		require.Equal(t, http.StatusServiceUnavailable, w.Code)
+		require.Contains(t, w.Body.String(), "MANAGED_CREDENTIAL_OPERATION_UNSUPPORTED")
+		var stored model.Channel
+		require.NoError(t, db.First(&stored, channel.Id).Error)
+		require.Equal(t, channel.CredentialRef, stored.CredentialRef)
+	})
+}

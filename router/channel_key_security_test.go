@@ -399,12 +399,15 @@ func TestChannelKeySecurityConfigReadDatabaseMatrix(t *testing.T) {
 				w := request("admin", "PUT", "/api/channel/", map[string]any{"id": ch.Id, "type": ch.Type, "name": label + "-renamed", "models": ch.Models, "group": ch.Group})
 				var updated map[string]any
 				require.NoError(t, common.Unmarshal(w.Body.Bytes(), &updated))
-				if managed {
-					require.Equal(t, http.StatusServiceUnavailable, w.Code)
-				} else {
-					require.Equal(t, true, updated["success"], w.Body.String())
-				}
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				require.Equal(t, true, updated["success"], w.Body.String())
 				assert.NotContains(t, w.Body.String(), "synthetic-config-header")
+				if managed {
+					w = request("admin", "PUT", "/api/channel/", map[string]any{"id": ch.Id, "key": "synthetic-config-key-replacement"})
+					require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+					assert.Contains(t, w.Body.String(), "MANAGED_CREDENTIAL_OPERATION_UNSUPPORTED")
+					assert.NotContains(t, w.Body.String(), "synthetic-config-key-replacement")
+				}
 				var after model.Channel
 				require.NoError(t, db.First(&after, ch.Id).Error)
 				assert.Equal(t, ch.HeaderOverride, after.HeaderOverride)
@@ -524,7 +527,7 @@ export function parseTaskResult(){return {};}`
 						assert.Equal(t, false, result["success"], "omitting type must not bypass task_plugin.bind")
 					}
 					if kindType != constant.ChannelTypeAnthropic {
-						body := map[string]any{"id": original.Id, "TYPE": constant.ChannelTypeAnthropic}
+						body := map[string]any{"id": original.Id}
 						if kindType == constant.ChannelTypeTaskPlugin {
 							body["setting"] = "{}"
 						} else {

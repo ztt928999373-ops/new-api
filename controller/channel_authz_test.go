@@ -96,6 +96,27 @@ func TestChannelHasSensitiveChanges(t *testing.T) {
 	})
 }
 
+func TestChannelRequestFieldMatchingUsesJSONCaseFolding(t *testing.T) {
+	origin := &model.Channel{Type: 1, Key: "managed-ref"}
+	updated := PatchChannel{Channel: *origin}
+	updated.Type = 2
+	assert.True(t, channelHasSensitiveChanges(&updated, origin, map[string]any{"TYPE": 2}))
+
+	assert.True(t, channelFieldIsClassified(channelReadOnlyFields, "Balance"))
+	assert.True(t, requestHasField(map[string]any{"BASE_URL": "https://example.com"}, "base_url"))
+	readOnly := PatchChannel{Channel: model.Channel{Balance: 42}}
+	clearChannelReadOnlyFields(&readOnly, map[string]any{"Balance": 42})
+	assert.Zero(t, readOnly.Balance)
+
+	requestData := map[string]any{
+		"Sensitive_Fields_Redacted": false,
+		"SENSITIVE_FIELDS_REDACTED": true,
+		"base_url":                  "https://example.com",
+	}
+	assert.True(t, takeChannelSensitiveFieldsRedacted(requestData))
+	assert.Equal(t, map[string]any{"base_url": "https://example.com"}, requestData)
+}
+
 func TestClearChannelReadOnlyFields(t *testing.T) {
 	channel := PatchChannel{Channel: model.Channel{
 		CreatedTime:        11,
