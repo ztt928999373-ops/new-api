@@ -95,7 +95,17 @@ func rejectUnsupportedManagedChannelOperation(c *gin.Context) {
 		query = query.Where("id = ?", input.ID)
 	}
 	var count int64
-	if query.Count(&count).Error != nil || count > 0 {
+	if err := query.Count(&count).Error; err != nil {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"success": false, "code": "MANAGED_CREDENTIAL_OPERATION_UNSUPPORTED", "message": common.NewMessage("Invalid request").Error()})
+		return
+	}
+	if count > 0 && route == "/" && c.Request.Method == http.MethodPut {
+		// The update controller enforces sensitive-field permissions and the
+		// model preserves the credential reference while rejecting plaintext keys.
+		c.Next()
+		return
+	}
+	if count > 0 {
 		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"success": false, "code": "MANAGED_CREDENTIAL_OPERATION_UNSUPPORTED", "message": common.NewMessage("Invalid request").Error()})
 		return
 	}

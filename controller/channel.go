@@ -1164,6 +1164,12 @@ func UpdateChannel(c *gin.Context) {
 	if _, provided := requestData["type"]; !provided {
 		channel.Type = originChannel.Type
 	}
+	if originChannel.CredentialRef != "" && channel.Type != originChannel.Type {
+		// Managed credentials are bound to their provider type. Type migration
+		// requires a dedicated credential operation, not a general config edit.
+		credentialFailure(c)
+		return
+	}
 
 	if channel.Type == constant.ChannelTypeTaskPlugin &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
