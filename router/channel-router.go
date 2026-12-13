@@ -72,6 +72,7 @@ func rejectUnsupportedManagedChannelOperation(c *gin.Context) {
 		// plaintext OpenAI channel around the secure creation/migration boundary.
 		query = model.DB.Model(&model.Channel{}).Where("((credential_ref IS NOT NULL AND credential_ref <> ?) OR type = ?)", "", constant.ChannelTypeOpenAI)
 	}
+	managedUpdateKey := ""
 	if id := c.Param("id"); id != "" {
 		n, err := strconv.Atoi(id)
 		if err != nil || n <= 0 {
@@ -81,12 +82,14 @@ func rejectUnsupportedManagedChannelOperation(c *gin.Context) {
 		query = query.Where("id = ?", n)
 	} else if route == "/" && c.Request.Method == http.MethodPut {
 		var input struct {
-			ID int `json:"id"`
+			ID  int    `json:"id"`
+			Key string `json:"key"`
 		}
 		if c.ShouldBindBodyWith(&input, binding.JSON) != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid request"})
 			return
 		}
+		managedUpdateKey = input.Key
 		if body, ok := c.Get(gin.BodyBytesKey); ok {
 			if data, valid := body.([]byte); valid {
 				c.Request.Body = io.NopCloser(bytes.NewReader(data))
@@ -100,8 +103,12 @@ func rejectUnsupportedManagedChannelOperation(c *gin.Context) {
 		return
 	}
 	if count > 0 && route == "/" && c.Request.Method == http.MethodPut {
+		if managedUpdateKey != "" {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"success": false, "code": "MANAGED_CREDENTIAL_OPERATION_UNSUPPORTED", "message": common.NewMessage("Invalid request").Error()})
+			return
+		}
 		// The update controller enforces sensitive-field permissions and the
-		// model preserves the credential reference while rejecting plaintext keys.
+		// model preserves the credential reference during configuration edits.
 		c.Next()
 		return
 	}
