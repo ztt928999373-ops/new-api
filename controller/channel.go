@@ -1126,16 +1126,6 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	normalizedRequestData := make(map[string]any, len(requestData))
-	for field, value := range requestData {
-		normalizedField := strings.ToLower(field)
-		if _, duplicate := normalizedRequestData[normalizedField]; duplicate {
-			common.ApiErrorT(c, "Invalid parameters")
-			return
-		}
-		normalizedRequestData[normalizedField] = value
-	}
-	requestData = normalizedRequestData
 	// The marker protects stale redacted snapshots; the permission check also
 	// protects hidden configuration when a client omits or forges that marker.
 	if redacted, _ := requestData["sensitive_fields_redacted"].(bool); redacted ||
@@ -1159,9 +1149,11 @@ func UpdateChannel(c *gin.Context) {
 		}
 	}
 	delete(requestData, "sensitive_fields_redacted")
-	if _, ok := requestData["status"]; ok {
-		common.ApiErrorT(c, "Invalid parameters")
-		return
+	for field := range requestData {
+		if strings.EqualFold(field, "status") {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
 	}
 	clearChannelReadOnlyFields(&channel, requestData)
 

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -98,23 +99,21 @@ var channelReadOnlyFields = map[string]struct{}{
 }
 
 func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]any) {
-	if _, ok := requestData["created_time"]; ok {
-		channel.CreatedTime = 0
-	}
-	if _, ok := requestData["test_time"]; ok {
-		channel.TestTime = 0
-	}
-	if _, ok := requestData["response_time"]; ok {
-		channel.ResponseTime = 0
-	}
-	if _, ok := requestData["balance"]; ok {
-		channel.Balance = 0
-	}
-	if _, ok := requestData["balance_updated_time"]; ok {
-		channel.BalanceUpdatedTime = 0
-	}
-	if _, ok := requestData["used_quota"]; ok {
-		channel.UsedQuota = 0
+	for field := range requestData {
+		switch strings.ToLower(field) {
+		case "created_time":
+			channel.CreatedTime = 0
+		case "test_time":
+			channel.TestTime = 0
+		case "response_time":
+			channel.ResponseTime = 0
+		case "balance":
+			channel.Balance = 0
+		case "balance_updated_time":
+			channel.BalanceUpdatedTime = 0
+		case "used_quota":
+			channel.UsedQuota = 0
+		}
 	}
 }
 
