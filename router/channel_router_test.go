@@ -431,7 +431,7 @@ func TestManagedChannelConfigurationUpdateAndOperationGuards(t *testing.T) {
 		},
 	}))
 	baseURL := "https://bailian.example"
-	channel := model.Channel{Name: "synthetic-managed-bailian", Type: constant.ChannelTypeAli, CredentialRef: "synthetic-credential-reference", Status: common.ChannelStatusManuallyDisabled, Group: "default", Models: "qwen4-max", BaseURL: &baseURL}
+	channel := model.Channel{Name: "synthetic-managed-bailian", Type: constant.ChannelTypeAli, CredentialRef: "synthetic-credential-reference", Status: common.ChannelStatusManuallyDisabled, CreatedTime: 123456, Group: "default", Models: "qwen4-max", BaseURL: &baseURL}
 	require.NoError(t, db.Create(&channel).Error)
 
 	engine := gin.New()
@@ -455,7 +455,7 @@ func TestManagedChannelConfigurationUpdateAndOperationGuards(t *testing.T) {
 	}
 
 	t.Run("base URL update preserves credential binding and disabled state", func(t *testing.T) {
-		w := request("root", fmt.Sprintf(`{"id":%d,"base_url":"https://bailian-updated.example","sensitive_fields_redacted":false}`, channel.Id))
+		w := request("root", fmt.Sprintf(`{"id":%d,"name":"synthetic-managed-bailian","type":%d,"base_url":"https://bailian-updated.example","openai_organization":"","models":"qwen4-max","group":"default","model_mapping":"","priority":0,"weight":0,"test_model":"","auto_ban":1,"status_code_mapping":"","tag":"","remark":"","setting":"{}","param_override":"","header_override":"","settings":"{}","other":"","sensitive_fields_redacted":false}`, channel.Id, constant.ChannelTypeAli))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		require.Contains(t, w.Body.String(), `"success":true`)
 		var stored model.Channel
@@ -463,6 +463,23 @@ func TestManagedChannelConfigurationUpdateAndOperationGuards(t *testing.T) {
 		require.Equal(t, "https://bailian-updated.example", stored.GetBaseURL())
 		require.Equal(t, channel.CredentialRef, stored.CredentialRef)
 		require.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status)
+	})
+	t.Run("case variant cannot change managed channel status", func(t *testing.T) {
+		w := request("root", fmt.Sprintf(`{"id":%d,"Status":1}`, channel.Id))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Contains(t, w.Body.String(), `"success":false`)
+		var stored model.Channel
+		require.NoError(t, db.First(&stored, channel.Id).Error)
+		assert.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status)
+		assert.Equal(t, "https://bailian-updated.example", stored.GetBaseURL())
+	})
+	t.Run("case variant cannot change server managed timestamps", func(t *testing.T) {
+		w := request("root", fmt.Sprintf(`{"id":%d,"Created_Time":999999}`, channel.Id))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Contains(t, w.Body.String(), `"success":true`)
+		var stored model.Channel
+		require.NoError(t, db.First(&stored, channel.Id).Error)
+		assert.EqualValues(t, 123456, stored.CreatedTime)
 	})
 	t.Run("sensitive write permission is still required", func(t *testing.T) {
 		w := request("admin", fmt.Sprintf(`{"id":%d,"base_url":"https://unauthorized.example","sensitive_fields_redacted":false}`, channel.Id))
