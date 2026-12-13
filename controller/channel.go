@@ -1128,15 +1128,14 @@ func UpdateChannel(c *gin.Context) {
 	}
 	// The marker protects stale redacted snapshots; the permission check also
 	// protects hidden configuration when a client omits or forges that marker.
-	if redacted, _ := requestData["sensitive_fields_redacted"].(bool); redacted ||
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSecretView) {
+	redacted := takeChannelSensitiveFieldsRedacted(requestData)
+	if redacted || !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSecretView) {
 		for field := range requestData {
 			// JSON struct decoding accepts case-insensitive field names.
-			if _, sensitive := channelSensitiveFields[strings.ToLower(field)]; sensitive {
+			if channelFieldIsClassified(channelSensitiveFields, field) {
 				delete(requestData, field)
 			}
 		}
-		delete(requestData, "sensitive_fields_redacted")
 		data, marshalErr := common.Marshal(requestData)
 		if marshalErr != nil {
 			common.ApiError(c, marshalErr)
@@ -1148,7 +1147,6 @@ func UpdateChannel(c *gin.Context) {
 			return
 		}
 	}
-	delete(requestData, "sensitive_fields_redacted")
 	for field := range requestData {
 		if strings.EqualFold(field, "status") {
 			common.ApiErrorT(c, "Invalid parameters")
@@ -1163,7 +1161,7 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if _, provided := requestData["type"]; !provided {
+	if !requestHasField(requestData, "type") {
 		channel.Type = originChannel.Type
 	}
 	if originChannel.CredentialRef != "" && channel.Type != originChannel.Type {
@@ -1210,7 +1208,7 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_, baseURLProvided := requestData["base_url"]
+	baseURLProvided := requestHasField(requestData, "base_url")
 	baseURLFromPluginDefault = baseURLFromPluginDefault && (baseURLProvided || channel.Type != originChannel.Type)
 	if baseURLFromPluginDefault {
 		channel.BaseURL = validation.BaseURL
@@ -1224,7 +1222,7 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	proxyChanged := false
-	_, settingProvided := requestData["setting"]
+	settingProvided := requestHasField(requestData, "setting")
 	if settingProvided {
 		newProxy, _ := service.NormalizeProxyURL(channel.GetSetting().Proxy)
 		normalizedOriginProxy, originProxyErr := service.NormalizeProxyURL(originProxy)
