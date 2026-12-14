@@ -29,7 +29,7 @@ import {
 import userEvent from '@testing-library/user-event'
 import { AxiosError, type AxiosResponse } from 'axios'
 import i18next from 'i18next'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import zhResource from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
@@ -80,7 +80,9 @@ const billResponse = {
   ],
 }
 
+let expectedWrites = 0
 beforeEach(() => {
+  expectedWrites = 0
   useAuthStore.setState({
     auth: {
       ...originalAuth,
@@ -126,7 +128,7 @@ beforeEach(() => {
 })
 afterEach(async () => {
   expect(api.post).not.toHaveBeenCalled()
-  expect(api.put).not.toHaveBeenCalled()
+  expect(api.put).toHaveBeenCalledTimes(expectedWrites)
   expect(api.delete).not.toHaveBeenCalled()
   clients.forEach((client) => client.clear())
   clients.length = 0
@@ -188,7 +190,9 @@ it('shows exact internal and unverified accounting sources without key disclosur
     screen.queryByText('synthetic-secret-must-not-render')
   ).not.toBeInTheDocument()
   expect(
-    screen.queryByRole('button', { name: /save|reconcile|unfreeze|delete/i })
+    screen.queryByRole('button', {
+      name: /configure budget|save|reconcile|unfreeze|delete/i,
+    })
   ).not.toBeInTheDocument()
   expect(
     screen.getByText(
@@ -432,4 +436,154 @@ it('pages statements on the server and resets to the first page when filters cha
       })
     )
   )
+})
+
+describe('initial Bailian budget', () => {
+  const endpoint = '/api/channel/2/upstream-budget'
+  beforeEach(() => {
+    const read = vi.mocked(api.get).getMockImplementation()
+    if (!read) throw new Error('Network fixture required')
+    vi.mocked(api.get).mockImplementation(async (url, config) => {
+      if (url === endpoint && !vi.mocked(api.put).mock.calls.length) {
+        throw new AxiosError('missing', undefined, undefined, undefined, {
+          status: 404,
+          data: { code: 'UPSTREAM_BUDGET_NOT_CONFIGURED' },
+        } as AxiosResponse)
+      }
+      if (url === endpoint) {
+        return {
+          data: {
+            success: true,
+            data: {
+              ...policy,
+              channel_id: 2,
+              model: 'qwen4-max',
+              limit_micros: 1000,
+              held_micros: 0,
+              allocated_liability_micros: 0,
+              enabled: true,
+              reconciliation_frozen: false,
+            },
+          },
+        }
+      }
+      return read(url, config)
+    })
+  })
+
+  async function openBudget() {
+    showPage()
+    await chooseChannel('2')
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Configure budget' })
+    )
+    return within(await screen.findByRole('alertdialog'))
+  }
+
+  it('requires explicit confirmation, writes one revision-zero policy and reads it back without enabling or testing', async () => {
+    vi.mocked(api.put).mockResolvedValue({
+      data: { success: true, protection: 'retained', budget_enabled: true },
+    })
+    const dialog = await openBudget()
+    expect(api.get).toHaveBeenCalledWith(
+      '/api/channel/',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          type: 17,
+          status: 'disabled',
+          view: 'cost_selector',
+        }),
+      })
+    )
+    expect(dialog.getByText('#2 · Synthetic Beta')).toBeVisible()
+    expect(dialog.getByText(/qwen4-max.*USD 0.001000/)).toBeVisible()
+    const button = dialog.getByRole('button', { name: 'Save changes' })
+    expect(button).toBeDisabled()
+    await userEvent.click(dialog.getByRole('checkbox'))
+    expect(api.put).not.toHaveBeenCalled()
+    expectedWrites = 1
+    const before = Math.floor(Date.now() / 1000)
+    await userEvent.click(button)
+    expect(await screen.findByText('USD 0.001000')).toBeVisible()
+    expect(api.put).toHaveBeenCalledWith(
+      endpoint,
+      {
+        expected_revision: 0,
+        enabled: true,
+        model: 'qwen4-max',
+        limit_micros: 1000,
+        attempt_ceiling_micros: 1000,
+        max_output_tokens: 16,
+        max_request_bytes: 256,
+        ceiling_confirmed: true,
+        cost_basis: expect.stringContaining('10/30 CNY'),
+        valid_until: expect.any(Number),
+      },
+      expect.objectContaining({ singleUseAuthorization: true })
+    )
+    const body = vi.mocked(api.put).mock.calls[0][1] as { valid_until: number }
+    expect(body.valid_until).toBeGreaterThanOrEqual(before + 1800)
+    expect(body.valid_until).toBeLessThanOrEqual(
+      Math.floor(Date.now() / 1000) + 1800
+    )
+    expect(
+      screen.queryByRole('button', { name: 'Configure budget' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('discards acknowledgement on cancel and channel change', async () => {
+    const dialog = await openBudget()
+    await userEvent.click(dialog.getByRole('checkbox'))
+    await userEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Configure budget' })
+    )
+    expect(screen.getByRole('checkbox')).not.toBeChecked()
+    await userEvent.keyboard('{Escape}')
+    await chooseChannel('1')
+    expect(await screen.findByText('Bill anomaly freeze')).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Configure budget' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('hides setup if the selected channel is outside the disabled Bailian selector', async () => {
+    const read = vi.mocked(api.get).getMockImplementation()
+    if (!read) throw new Error('Network fixture required')
+    vi.mocked(api.get).mockImplementation(async (url, config) => {
+      if (
+        url === '/api/channel/' &&
+        (config?.params as { type?: number })?.type === 17
+      ) {
+        return {
+          data: {
+            success: true,
+            data: { items: [{ id: 1, name: 'Synthetic Alpha' }], total: 1 },
+          },
+        }
+      }
+      return read(url, config)
+    })
+    const view = showPage()
+    await chooseChannel('2')
+    await screen.findByText('No budget configured')
+    await waitFor(() => expect(clients[0].isFetching()).toBe(0))
+    expect(
+      view.queryByRole('button', { name: 'Configure budget' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('refreshes on a concurrent change without retrying or overwriting the new budget', async () => {
+    vi.mocked(api.put).mockRejectedValue(
+      new AxiosError('conflict', undefined, undefined, undefined, {
+        status: 409,
+      } as AxiosResponse)
+    )
+    const dialog = await openBudget()
+    await userEvent.click(dialog.getByRole('checkbox'))
+    expectedWrites = 1
+    await userEvent.click(dialog.getByRole('button', { name: 'Save changes' }))
+    expect(await screen.findByText('USD 0.001000')).toBeVisible()
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  })
 })

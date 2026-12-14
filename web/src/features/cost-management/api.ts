@@ -93,9 +93,18 @@ export type CostFilters = {
   end?: number
 }
 
-export async function readCostChannels(page: number, signal?: AbortSignal) {
+export async function readCostChannels(
+  page: number,
+  signal?: AbortSignal,
+  disabledBailianOnly = false
+) {
   const response = await api.get('/api/channel/', {
-    params: { p: page, page_size: 50, view: 'cost_selector' },
+    params: {
+      p: page,
+      page_size: 50,
+      view: 'cost_selector',
+      ...(disabledBailianOnly ? { type: 17, status: 'disabled' } : {}),
+    },
     signal,
     disableDuplicate: true,
   })
@@ -109,6 +118,48 @@ export async function readCostChannels(page: number, signal?: AbortSignal) {
       total: z.number().int().nonnegative(),
     })
     .parse(data)
+}
+
+// Keep the cost page on the ID/name selector, never the channel editor DTO.
+export async function isDisabledBailian(
+  id: number,
+  name: string,
+  signal: AbortSignal
+) {
+  for (let page = 1; ; page++) {
+    const { items, total } = await readCostChannels(page, signal, true)
+    if (items.some((item) => item.id === id && item.name === name)) return true
+    if (!items.length || page * 50 >= total) return false
+  }
+}
+
+export const pilotBudget = {
+  model: 'qwen4-max',
+  max_request_bytes: 256,
+  max_output_tokens: 16,
+  attempt_ceiling_micros: 1000,
+} as const
+
+export async function createPilotBudget(id: number): Promise<void> {
+  const response = await api.put(
+    `/api/channel/${id}/upstream-budget`,
+    {
+      ...pilotBudget,
+      expected_revision: 0,
+      enabled: true,
+      limit_micros: pilotBudget.attempt_ceiling_micros,
+      valid_until: Math.floor(Date.now() / 1000) + 30 * 60,
+      ceiling_confirmed: true,
+      cost_basis:
+        'Bailian Beijing qwen4-max: 10/30 CNY per million input/output tokens, 64/16 token plan, 7.3 CNY/USD, padded to USD 0.001 per attempt.',
+    },
+    { singleUseAuthorization: true, timeout: 15000 }
+  )
+  z.object({
+    success: z.literal(true),
+    protection: z.literal('retained'),
+    budget_enabled: z.literal(true),
+  }).parse(requireServerSuccess(response.data))
 }
 
 export async function readBudget(

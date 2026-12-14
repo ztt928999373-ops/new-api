@@ -7498,7 +7498,16 @@
     "Supplier statement filters": "Supplier statement filters",
     "YYYY-MM-DD HH:mm:ss": "YYYY-MM-DD HH:mm:ss",
     "Log ID": "Log ID",
-    "Log type": "Log type"
+    "Log type": "Log type",
+    "Bailian · {{model}} · One attempt in 30 minutes. Total and per-attempt limit: {{amount}}.": "Bailian · {{model}} · 30 分間に 1 回のみ。総額と 1 回の上限：{{amount}}。",
+    "Budget protection": "予算保護",
+    "Budget protection is permanent, even after expiry. Saving does not enable the channel or send a request.": "期限後も予算保護は解除されません。保存してもチャネルの有効化やモデルへの送信は行われません。",
+    "Budget save not confirmed. Check the channel and refresh before trying again.": "予算の保存を確認できません。再試行前にチャネルを確認して再読み込みしてください。",
+    "Configure budget": "予算を設定",
+    "Cost management requires channel sensitive-write permission.": "費用管理にはチャネルの機密設定の書き込み権限が必要です。",
+    "I verified the ceiling at CNY 10/30 per million input/output tokens for a 64/16 token plan. The channel is manually disabled with no pending requests.": "入力・出力 64/16 トークン、100 万あたり 10/30 元で上限を確認しました。チャネルは手動で無効にし、処理中のリクエストはありません。",
+    "Internal budget protection is not a supplier account hard limit. Supplier statements are read-only.": "内部予算はプロバイダーの請求上限ではありません。請求明細は閲覧専用です。",
+    "Request: up to {{bytes}} bytes. Output: up to {{tokens}} tokens. No streaming or thinking.": "リクエストは最大 {{bytes}} バイト、出力は最大 {{tokens}} トークン。ストリーミングと思考モードは無効です。"
   },
   "Secure credential": "Secure credential",
   "Prepare secure OpenAI channel": "Prepare secure OpenAI channel",
