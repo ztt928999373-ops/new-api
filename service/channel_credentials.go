@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -225,11 +226,39 @@ type channelRequestLease struct {
 
 const channelRequestLeaseKey = "supplier_credential_request_lease"
 
+// ManagedResponsesChannel requires an independently approved HTTPS origin.
+// Absent configuration leaves this path closed, including for existing pilots.
+func ManagedResponsesChannel(ch *model.Channel) bool {
+	if ch == nil || ch.CredentialRef == "" || ch.Key != "" || ch.ChannelInfo.IsMultiKey || !credentials.OpenAIManagedConfiguration(*ch) {
+		return false
+	}
+	origin := os.Getenv("MANAGED_RESPONSES_ORIGIN")
+	u, err := url.Parse(origin)
+	if err != nil || u.Hostname() == "" || origin != "https://"+u.Hostname() || ch.GetBaseURL() != origin {
+		return false
+	}
+	return ch.Models != "" && !strings.Contains(ch.Models, ",") && ch.GetModelMapping() == "" &&
+		ch.Group != "" && ch.Group != "auto" && !strings.Contains(ch.Group, ",")
+}
+
 // BindChannelCredentialRequest is the runtime entry point. Retries first release
 // the previous lease and restore its parent context; they never reuse plaintext.
 func BindChannelCredentialRequest(c *gin.Context, ch *model.Channel, userID int) (*model.Channel, error) {
 	ReleaseChannelCredentialRequest(c)
-	if c.Request == nil || (c.Request.URL.Path != "/v1/chat/completions" && c.Request.URL.Path != "/pg/chat/completions") {
+	if c.Request == nil {
+		return nil, credentialcrypto.ErrUnavailable
+	}
+	switch c.Request.URL.Path {
+	case "/v1/chat/completions", "/pg/chat/completions":
+	case "/v1/responses":
+		if c.Request.Method != http.MethodPost || !ManagedResponsesChannel(ch) || !ch.UpstreamBudgetEnabled || model.DB == nil {
+			return nil, credentialcrypto.ErrUnavailable
+		}
+		var policy model.UpstreamBudget
+		if model.DB.WithContext(c.Request.Context()).First(&policy, "channel_id = ?", ch.Id).Error != nil || policy.Provider != model.ResponsesBudgetProvider || !policy.Enabled || policy.Model != ch.Models {
+			return nil, credentialcrypto.ErrUnavailable
+		}
+	default:
 		return nil, credentialcrypto.ErrUnavailable
 	}
 	parent := c.Request.Context()

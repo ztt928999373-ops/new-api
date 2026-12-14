@@ -21,6 +21,9 @@ var ErrUpstreamBudget = errors.New("upstream budget unavailable")
 // conservatively allocated liability, NOT a measured supplier invoice.
 const MaxUpstreamBudgetMicros int64 = 9_000_000_000_000_000
 
+// A separate, opt-in policy, not an extension of the Chat pilot's permissions.
+const ResponsesBudgetProvider = "openai_responses"
+
 type UpstreamBudget struct {
 	ChannelID            int    `gorm:"primaryKey;autoIncrement:false" json:"channel_id"`
 	Provider             string `gorm:"size:32" json:"provider"`
@@ -70,7 +73,10 @@ func ConfigureUpstreamBudget(ctx context.Context, db *gorm.DB, policy UpstreamBu
 		if channel.Type == constant.ChannelTypeAli && policy.Provider != "bailian" {
 			return ErrUpstreamBudget
 		}
-		if channel.Type == constant.ChannelTypeOpenAI && policy.Provider != "" && policy.Provider != "openai" {
+		if channel.Type == constant.ChannelTypeOpenAI && policy.Provider != "" && policy.Provider != "openai" && policy.Provider != ResponsesBudgetProvider {
+			return ErrUpstreamBudget
+		}
+		if policy.Provider == ResponsesBudgetProvider && (channel.Key != "" || (expected == 0 && channel.Status != common.ChannelStatusManuallyDisabled)) {
 			return ErrUpstreamBudget
 		}
 		// Initial activation requires maintenance. Operators must drain calls
@@ -82,6 +88,12 @@ func ConfigureUpstreamBudget(ctx context.Context, db *gorm.DB, policy UpstreamBu
 			return ErrUpstreamBudget
 		}
 		query := tx.Model(&UpstreamBudget{}).Where("channel_id = ? AND revision = ? AND held_micros <= ? - charged_micros", policy.ChannelID, expected, policy.LimitMicros)
+		// Never convert an existing pilot into a Responses channel or vice versa.
+		if expected > 0 && policy.Provider == ResponsesBudgetProvider {
+			query = query.Where("provider = ?", ResponsesBudgetProvider)
+		} else {
+			query = query.Where("(provider IS NULL OR provider <> ?)", ResponsesBudgetProvider)
+		}
 		if policy.Enabled {
 			query = query.Where("(reconciliation_frozen = ? OR reconciliation_frozen IS NULL)", false)
 		}

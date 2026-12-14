@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/internal/testchannel"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/credentialcrypto"
 	"github.com/QuantumNous/new-api/relay/channel"
@@ -35,6 +36,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/service/credentials"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
@@ -891,6 +893,32 @@ func TestUpstreamBudgetHTTPAttemptsAndPermissions(t *testing.T) {
 	require.NoError(t, db.First(&configuredState, "channel_id = ?", ch.Id).Error)
 	require.Zero(t, configuredState.HeldMicros)
 	require.Zero(t, configuredState.ChargedMicros, "client cannot overwrite financial counters")
+
+	t.Run("responses requires an explicitly approved origin and a fresh budget", func(t *testing.T) {
+		const origin = "https://supplier.invalid"
+		fresh := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "synthetic-opt-in", CredentialRef: "synthetic-reference", Models: p.Model, Group: "default", BaseURL: common.GetPointer(origin), Status: common.ChannelStatusManuallyDisabled}
+		require.NoError(t, db.Create(&fresh).Error)
+		configuration["provider"] = model.ResponsesBudgetProvider
+		configuration["expected_revision"] = 0
+		payload, err := common.Marshal(configuration)
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			approved string
+			want     int
+		}{{"", 400}, {"https://other.invalid", 400}, {origin, 200}, {origin, 409}} {
+			t.Setenv("MANAGED_RESPONSES_ORIGIN", tc.approved)
+			request := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/channel/%d/upstream-budget", fresh.Id), strings.NewReader(string(payload)))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Authorization", "Bearer "+tokens[100])
+			result := httptest.NewRecorder()
+			api.ServeHTTP(result, request)
+			require.Equal(t, tc.want, result.Code)
+		}
+		var saved model.UpstreamBudget
+		require.NoError(t, db.First(&saved, "channel_id = ?", fresh.Id).Error)
+		assert.Equal(t, model.ResponsesBudgetProvider, saved.Provider)
+		assert.EqualValues(t, 1, saved.Revision)
+	})
 	p.Revision = 2
 	service.InitHttpClient()
 	client := service.GetHttpClient()
@@ -2114,4 +2142,209 @@ func TestUpstreamBudgetManagedBailianKeyAdmission(t *testing.T) {
 			require.EqualValues(t, 1, calls.Load(), "managed Bailian with an empty legacy key remains admissible")
 		})
 	}
+}
+
+func TestUpstreamBudgetManagedResponses(t *testing.T) {
+	for _, kind := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(kind, func(t *testing.T) {
+			db := setupUpstreamBudgetDB(t, kind)
+			require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
+			const origin = "https://supplier.invalid"
+			t.Setenv("MANAGED_RESPONSES_ORIGIN", origin)
+			ch := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "synthetic-responses", CredentialRef: installBudgetTestCredential(t, db, 1), Status: common.ChannelStatusManuallyDisabled, Models: "synthetic-model", Group: "default", BaseURL: common.GetPointer(origin)}
+			require.NoError(t, db.Create(&ch).Error)
+			t.Cleanup(func() {
+				require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.UpstreamCostReservation{}).Error)
+				require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.UpstreamBudget{}).Error)
+				require.NoError(t, db.Delete(&ch).Error)
+			})
+			p := model.UpstreamBudget{ChannelID: ch.Id, Provider: model.ResponsesBudgetProvider, Enabled: true, LimitMicros: 40, AttemptCeilingMicros: 10, Model: ch.Models, MaxRequestBytes: 4096, MaxOutputTokens: 64, ValidUntil: time.Now().Unix() + 3600, CeilingConfirmed: true, CostBasisHash: strings.Repeat("a", 64)}
+			require.NoError(t, model.ConfigureUpstreamBudget(t.Context(), db, p, 0))
+			legacy := p
+			legacy.Provider = "openai"
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(t.Context(), db, legacy, 1), model.ErrUpstreamBudget)
+			pilot, pilotPolicy := syntheticBudgetChannel(t, db)
+			pilotPolicy.Provider = model.ResponsesBudgetProvider
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(t.Context(), db, pilotPolicy, 1), model.ErrUpstreamBudget)
+			require.NoError(t, db.Model(&pilot).Update("status", common.ChannelStatusManuallyDisabled).Error)
+			require.NoError(t, db.Model(&ch).Update("status", common.ChannelStatusEnabled).Error)
+			require.NoError(t, db.First(&ch, ch.Id).Error)
+			if kind == "sqlite" {
+				testManagedResponsesRelay(t, db, ch)
+				return
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Set("token_id", 1)
+			c.Set("token_model_limit_enabled", true)
+			c.Set("token_model_limit", map[string]bool{ch.Models: true})
+			common.SetContextKey(c, constant.ContextKeyTokenGroup, ch.Group)
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, ch.Group)
+			_, err := service.BindChannelCredentialRequest(c, &ch, 1)
+			require.NoError(t, err)
+			defer service.ReleaseChannelCredentialRequest(c)
+			req, err := http.NewRequest(http.MethodPost, origin+"/v1/responses", strings.NewReader(`{"model":"synthetic-model","input":"hi"}`))
+			require.NoError(t, err)
+			attempt, err := service.BeginUpstreamBudget(c, req, ch.Id, ch.Type)
+			require.NoError(t, err)
+			require.NotNil(t, attempt)
+			attempt.Finish()
+			var saved model.UpstreamBudget
+			require.NoError(t, db.First(&saved, "channel_id = ?", ch.Id).Error)
+			assert.EqualValues(t, 10, saved.ChargedMicros)
+			assert.Zero(t, saved.HeldMicros)
+		})
+	}
+}
+
+func testManagedResponsesRelay(t *testing.T, db *gorm.DB, ch model.Channel) {
+	t.Helper()
+	require.NoError(t, db.AutoMigrate(&model.SupplierCostStatement{}, &model.User{}, &model.Token{}, &model.Ability{}, &model.Option{}, &model.Log{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
+	user := model.User{Username: "synthetic-responses", Role: 1, Status: 1, Group: ch.Group, Quota: 1000000, AffCode: "responses"}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "syntheticresponsesclient", Status: 1, ExpiredTime: -1, RemainQuota: 1000000, Group: ch.Group, ModelLimitsEnabled: true, ModelLimits: ch.Models}
+	require.NoError(t, db.Create(&token).Error)
+	require.NoError(t, db.Create(&model.Ability{ChannelId: ch.Id, Group: ch.Group, Model: ch.Models, Enabled: true}).Error)
+	old := config.GlobalConfig.ExportAllConfigs()
+	settings := map[string]string{"billing_setting.billing_mode": `{"synthetic-model":"tiered_expr"}`, "billing_setting.billing_expr": `{"synthetic-model":"tier(\"base\", p * 2 + cr * 1 + c * 4)"}`, "group_ratio_setting.group_ratio": `{"default":1}`}
+	require.NoError(t, config.GlobalConfig.LoadFromDB(settings))
+	retries, memory, batch, logs, timeout, unit := common.RetryTimes, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.StreamingTimeout, common.QuotaPerUnit
+	common.RetryTimes, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.StreamingTimeout, common.QuotaPerUnit = 2, false, false, true, 30, 500000
+	service.InitHttpClient()
+	client := service.GetHttpClient()
+	transport := client.Transport
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+		client.Transport = transport
+		common.RetryTimes, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.StreamingTimeout, common.QuotaPerUnit = retries, memory, batch, logs, timeout, unit
+		for key := range settings {
+			settings[key] = old[key]
+		}
+		require.NoError(t, config.GlobalConfig.LoadFromDB(settings))
+	})
+	var sends int
+	client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+		sends++
+		require.Equal(t, "https://supplier.invalid/v1/responses", req.URL.String())
+		require.Nil(t, req.GetBody)
+		var request map[string]any
+		require.NoError(t, common.DecodeJson(req.Body, &request))
+		assert.Equal(t, false, request["store"])
+		assert.Equal(t, true, request["stream"])
+		assert.Equal(t, ch.Models, request["model"])
+		if sends == 1 {
+			assert.EqualValues(t, 64, request["max_output_tokens"])
+			assert.NotEmpty(t, request["tools"])
+		} else if sends == 2 {
+			assert.EqualValues(t, 32, request["max_output_tokens"])
+			assert.Contains(t, fmt.Sprint(request["input"]), "function_call_output")
+		} else if sends == 3 {
+			return nil, errors.New("synthetic disconnect")
+		} else {
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.created\"}\n\n"))}, nil
+		}
+		delta := `{"type":"response.output_item.done","item":{"type":"function_call","name":"lookup","call_id":"call_1","arguments":"{}"}}`
+		if sends == 2 {
+			delta = `{"type":"response.output_text.delta","delta":"answer"}`
+		}
+		terminal := `{"type":"response.completed","response":{"status":"completed","model":"synthetic-model","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80},"output_tokens":10,"total_tokens":110}}}`
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + delta + "\n\ndata: " + terminal + "\n\n"))}, nil
+	})
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	SetTaskPluginProtocolRouter(engine)
+	send := func(data string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(data))
+		req.Header.Set("Authorization", "Bearer "+token.Key)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+		return w
+	}
+	const first = `{"model":"synthetic-model","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`
+	const followup = `{"model":"synthetic-model","stream":true,"max_output_tokens":32,"input":[{"type":"function_call","call_id":"call_1","arguments":"{}","name":"lookup"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`
+	for _, denied := range []struct {
+		row             any
+		column          string
+		invalid, normal any
+	}{
+		{&token, "status", common.TokenStatusDisabled, common.TokenStatusEnabled},
+		{&token, "expired_time", int64(1), int64(-1)},
+		{&token, "unlimited_quota", true, false},
+		{&token, "cross_group_retry", true, false},
+		{&ch, "status", common.ChannelStatusManuallyDisabled, common.ChannelStatusEnabled},
+		{&ch, "upstream_budget_enabled", false, true},
+		{&ch, "base_url", "https://other.invalid", ch.GetBaseURL()},
+	} {
+		require.NoError(t, db.Model(denied.row).Update(denied.column, denied.invalid).Error)
+		require.GreaterOrEqual(t, send(first).Code, 400, denied.column)
+		require.NoError(t, db.Model(denied.row).Update(denied.column, denied.normal).Error)
+		if denied.column == "expired_time" {
+			require.NoError(t, db.Model(&token).Update("status", common.TokenStatusEnabled).Error)
+		}
+	}
+	var budget model.UpstreamBudget
+	require.NoError(t, db.First(&budget, "channel_id = ?", ch.Id).Error)
+	for _, state := range []struct {
+		column          string
+		invalid, normal any
+	}{
+		{"valid_until", int64(1), budget.ValidUntil}, {"enabled", false, true}, {"reconciliation_frozen", true, false},
+	} {
+		require.NoError(t, db.Model(&budget).Update(state.column, state.invalid).Error)
+		require.GreaterOrEqual(t, send(first).Code, 400, state.column)
+		require.NoError(t, db.Model(&budget).Update(state.column, state.normal).Error)
+	}
+	for _, bad := range []string{
+		strings.Replace(first, `"function"`, `"web_search"`, 1),
+		strings.Replace(first, `"input_text"`, `"input_image"`, 1),
+		strings.Replace(followup, `:32`, `:65`, 1),
+		strings.Replace(first, "hi", strings.Repeat("a", 4100), 1),
+		strings.Replace(first, `"stream":true`, `"stream":true,"store":true`, 1),
+		strings.Replace(first, `"stream":true`, `"stream":true,"previous_response_id":"unbounded"`, 1),
+	} {
+		require.GreaterOrEqual(t, send(bad).Code, 400)
+	}
+	require.Zero(t, sends)
+	reservations := map[string]string{}
+	for i, body := range []string{first, followup} {
+		w := send(body)
+		require.Equal(t, 200, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), []string{"call_1", "answer"}[i])
+		require.Contains(t, w.Body.String(), "response.completed")
+		require.NotEmpty(t, w.Header().Get("X-Upstream-Reservation-ID"))
+		reservations[w.Header().Get(common.RequestIdKey)] = w.Header().Get("X-Upstream-Reservation-ID")
+	}
+	require.GreaterOrEqual(t, send(first).Code, 400)
+	require.Equal(t, 3, sends, "an upstream error cannot be retried")
+	interrupted := send(first)
+	require.Contains(t, interrupted.Body.String(), "response.created")
+	require.NotContains(t, interrupted.Body.String(), "response.completed")
+	require.Equal(t, 4, sends)
+	require.GreaterOrEqual(t, send(first).Code, 400)
+	require.Equal(t, 4, sends, "no send after exhaustion")
+	var policy model.UpstreamBudget
+	require.NoError(t, db.First(&policy, "channel_id = ?", ch.Id).Error)
+	assert.EqualValues(t, 40, policy.ChargedMicros)
+	assert.Zero(t, policy.HeldMicros)
+	var entries []model.Log
+	require.NoError(t, db.Where("token_id = ? AND type = ? AND completion_tokens > 0", token.Id, model.LogTypeConsume).Find(&entries).Error)
+	require.Len(t, entries, 2)
+	for _, entry := range entries {
+		require.Contains(t, reservations, entry.RequestId)
+		statement, err := model.ImportSupplierCost(t.Context(), db, ch.Id, model.SupplierCostInput{Account: "synthetic", Bill: "test-bill", Line: entry.RequestId, Currency: "USD", ReservationID: reservations[entry.RequestId], ActualMicros: 6, EstimatedMicros: common.GetPointer(int64(6)), Evidence: "synthetic-invoice-line", Confirmed: true})
+		require.NoError(t, err)
+		assert.Equal(t, "settled", statement.State)
+		assert.Equal(t, entry.RequestId, statement.RequestID)
+		assert.Equal(t, 100, entry.PromptTokens)
+		assert.Equal(t, 10, entry.CompletionTokens)
+		assert.Equal(t, 80, entry.Quota, "(20*2 + 80*1 + 10*4) / 2")
+	}
+	require.NoError(t, db.First(&policy, "channel_id = ?", ch.Id).Error)
+	assert.EqualValues(t, 32, policy.ChargedMicros, "two synthetic bills plus two conservative ceilings")
+	require.NoError(t, db.First(&user, user.Id).Error)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, 1000000-160, user.Quota)
+	assert.Equal(t, 1000000-160, token.RemainQuota)
 }
