@@ -45,15 +45,8 @@ func isManagedBailianChannel(channel model.Channel) bool {
 	if channel.Type != constant.ChannelTypeAli || channel.CredentialRef == "" || channel.Key != "" {
 		return false
 	}
-	if channel.BaseURL == nil || !ValidateBailianBaseURL(*channel.BaseURL) || channel.Models != "qwen4-max" || channel.Other != "" || channel.OtherSettings != "" || channel.ChannelInfo.IsMultiKey {
-		return false
-	}
-	for _, value := range []*string{channel.Setting, channel.ParamOverride, channel.HeaderOverride, channel.ModelMapping} {
-		if value != nil && *value != "" {
-			return false
-		}
-	}
-	return true
+	return channel.BaseURL != nil && ValidateBailianBaseURL(*channel.BaseURL) &&
+		channel.Models == "qwen4-max" && !channel.ChannelInfo.IsMultiKey && hasDefaultBailianOptions(&channel)
 }
 
 // ReadEnabledUpstreamChannel checks the authoritative row at the final send

@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/credentialcrypto"
 	"github.com/QuantumNous/new-api/service/credentials"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -105,6 +106,66 @@ func ConfiguredCredentialStore() *credentials.Store {
 	return s
 }
 
+// The channel editor serializes these defaults even when no options are enabled.
+// Keep the two objects separate: future or misplaced fields require review.
+var bailianSettingDefaults = map[string]string{
+	"force_format":                "false",
+	"thinking_to_content":         "false",
+	"proxy":                       `""`,
+	"pass_through_body_enabled":   "false",
+	"responses_websocket_enabled": "false",
+	"system_prompt":               `""`,
+	"system_prompt_override":      "false",
+}
+
+var bailianOtherDefaults = map[string]string{
+	"disable_task_polling_sleep":                 "false",
+	"upstream_model_update_check_enabled":        "false",
+	"upstream_model_update_auto_sync_enabled":    "false",
+	"upstream_model_update_ignored_models":       "[]",
+	"upstream_model_update_last_detected_models": "[]",
+	"upstream_model_update_last_check_time":      "0",
+}
+
+func matchesBailianDefaults(raw string, defaults map[string]string) bool {
+	if raw == "" {
+		return true
+	}
+	if !gjson.Valid(raw) {
+		return false
+	}
+	obj := gjson.Parse(raw)
+	if !obj.IsObject() {
+		return false
+	}
+	// Inspect every occurrence before any decoder can merge duplicate keys.
+	seen := make(map[string]bool, len(defaults))
+	valid := true
+	obj.ForEach(func(key, value gjson.Result) bool {
+		name := key.String()
+		expected, known := defaults[name]
+		if !known || seen[name] || value.Raw != expected {
+			valid = false
+			return false
+		}
+		seen[name] = true
+		return true
+	})
+	return valid
+}
+
+func hasDefaultBailianOptions(ch *model.Channel) bool {
+	if ch.Other != "" || !matchesBailianDefaults(ch.OtherSettings, bailianOtherDefaults) {
+		return false
+	}
+	for _, override := range []*string{ch.ParamOverride, ch.HeaderOverride, ch.ModelMapping} {
+		if override != nil && *override != "" {
+			return false
+		}
+	}
+	return ch.Setting == nil || matchesBailianDefaults(*ch.Setting, bailianSettingDefaults)
+}
+
 // acquireChannelForRequest is private: plaintext is only exposed together with
 // a request-lifetime lease through BindChannelCredentialRequest.
 func acquireChannelForRequest(ctx context.Context, ch *model.Channel, userID int) (*model.Channel, *credentials.Lease, error) {
@@ -117,7 +178,7 @@ func acquireChannelForRequest(ctx context.Context, ch *model.Channel, userID int
 	if ch.Type == constant.ChannelTypeOpenAI && !credentials.OpenAIManagedConfiguration(*ch) {
 		return nil, nil, credentialcrypto.ErrUnavailable
 	}
-	if (ch.Type != constant.ChannelTypeOpenAI && ch.Type != constant.ChannelTypeAli) || (ch.Type == constant.ChannelTypeAli && (ch.Other != "" || ch.OtherSettings != "" || (ch.Setting != nil && *ch.Setting != "") || (ch.HeaderOverride != nil && *ch.HeaderOverride != "") || (ch.ParamOverride != nil && *ch.ParamOverride != ""))) {
+	if ch.Type != constant.ChannelTypeOpenAI && (ch.Type != constant.ChannelTypeAli || !hasDefaultBailianOptions(ch)) {
 		return nil, nil, credentialcrypto.ErrUnavailable
 	}
 	r := channelCredentialResolver.Load()
@@ -135,7 +196,7 @@ func acquireChannelForRequest(ctx context.Context, ch *model.Channel, userID int
 	// Managed Bailian credentials are limited to approved models and official
 	// Beijing endpoints; no user-controlled redirect target is accepted.
 	if ch.Type == constant.ChannelTypeAli {
-		if ch.BaseURL == nil || !ValidateBailianBaseURL(*ch.BaseURL) || !BailianModelAllowed(ch.Models) || (ch.ModelMapping != nil && *ch.ModelMapping != "") || ch.ChannelInfo.IsMultiKey || common.TLSInsecureSkipVerify || common.DebugEnabled {
+		if ch.BaseURL == nil || !ValidateBailianBaseURL(*ch.BaseURL) || !BailianModelAllowed(ch.Models) || ch.ChannelInfo.IsMultiKey || common.TLSInsecureSkipVerify || common.DebugEnabled {
 			return nil, nil, credentialcrypto.ErrUnavailable
 		}
 		store := ConfiguredCredentialStore()
