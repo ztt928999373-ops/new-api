@@ -422,6 +422,10 @@ func testPilotAuthenticatedSettlement(t *testing.T, bailian bool) {
 	}
 }
 
+// Default JSON emitted by the channel editor for a Bailian channel.
+const bailianFormSetting = `{"force_format":false,"thinking_to_content":false,"proxy":"","pass_through_body_enabled":false,"responses_websocket_enabled":false,"system_prompt":"","system_prompt_override":false}`
+const bailianFormSettings = `{"disable_task_polling_sleep":false,"upstream_model_update_check_enabled":false,"upstream_model_update_auto_sync_enabled":false,"upstream_model_update_ignored_models":[],"upstream_model_update_last_detected_models":[],"upstream_model_update_last_check_time":0}`
+
 func TestManagedBailianAuthenticatedBudgetSettlement(t *testing.T) {
 	testManagedBailianAuthenticatedBudgetSettlement(t, "", 1000, 0, 0, 7)
 }
@@ -472,7 +476,11 @@ func testManagedBailianAuthenticatedBudgetSettlement(t *testing.T, details strin
 	}()
 
 	baseURL := "https://ws-abcdefghijklmnop.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-	t.Setenv("BAILIAN_BASE_URL", baseURL)
+	if details == "" {
+		t.Setenv("BAILIAN_BASE_URL", "https://dashscope.aliyuncs.com")
+	} else {
+		t.Setenv("BAILIAN_BASE_URL", baseURL)
+	}
 	t.Setenv("BAILIAN_ALLOWED_MODELS", "qwen4-max")
 	previousPrices := ratio_setting.ModelPrice2JSONString()
 	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
@@ -566,6 +574,71 @@ func testManagedBailianAuthenticatedBudgetSettlement(t *testing.T, details strin
 	require.NoError(t, model.DB.First(&encryptedCredential, "credential_id = ? AND version = ?", channelRow.CredentialRef, 1).Error)
 	require.NotEmpty(t, encryptedCredential.Envelope)
 	require.NotContains(t, encryptedCredential.Envelope, "synthetic-bailian-upstream-key")
+
+	if details == "" {
+		other := model.Channel{Name: "synthetic-other", Type: constant.ChannelTypeAli, Status: common.ChannelStatusManuallyDisabled}
+		require.NoError(t, model.DB.Create(&other).Error)
+		var before model.Channel
+		require.NoError(t, model.DB.First(&before, other.Id).Error)
+		edit := api(http.MethodPut, "/api/channel/", adminSession.AccessToken, map[string]any{
+			"id": channelID, "type": constant.ChannelTypeAli, "name": channelRow.Name,
+			"models": "qwen4-max", "group": "bailian-pilot", "base_url": baseURL,
+			"setting": bailianFormSetting, "settings": bailianFormSettings,
+			"param_override": "", "header_override": "", "model_mapping": "", "other": "",
+		})
+		require.Equal(t, http.StatusOK, edit.Code)
+		require.Contains(t, edit.Body.String(), `"success":true`)
+		var saved, after model.Channel
+		require.NoError(t, model.DB.First(&saved, channelID).Error)
+		require.NoError(t, model.DB.First(&after, other.Id).Error)
+		require.Equal(t, before, after)
+		require.Equal(t, channelRow.CredentialRef, saved.CredentialRef)
+		require.Equal(t, common.ChannelStatusManuallyDisabled, saved.Status)
+		require.Equal(t, baseURL, saved.GetBaseURL())
+		require.Equal(t, common.GetPointer(bailianFormSetting), saved.Setting)
+		require.Equal(t, bailianFormSettings, saved.OtherSettings)
+
+		for _, tc := range []struct{ name, field, value string }{
+			{"unknown", "setting", `{"future_flag":false}`},
+			{"invalid", "settings", `{"unfinished":`},
+			{"null", "setting", "null"},
+			{"wrong_type", "setting", `{"proxy":false}`},
+			{"duplicate", "setting", `{"proxy":"nonempty","proxy":""}`},
+			{"proxy", "setting", `{"proxy":"https://proxy.example"}`},
+			{"passthrough", "setting", `{"pass_through_body_enabled":true}`},
+			{"sync", "settings", `{"upstream_model_update_auto_sync_enabled":true}`},
+			{"ignored_models", "settings", `{"upstream_model_update_ignored_models":["model"]}`},
+			{"misplaced", "settings", `{"force_format":false}`},
+			{"headers", "header_override", `{"X-Example":"value"}`},
+			{"params", "param_override", `{"temperature":1}`},
+			{"mapping", "model_mapping", `{"qwen4-max":"other"}`},
+			{"workspace_root", "base_url", strings.TrimSuffix(baseURL, "/compatible-mode/v1")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ch := saved
+				switch tc.field {
+				case "setting":
+					ch.Setting = &tc.value
+				case "settings":
+					ch.OtherSettings = tc.value
+				case "base_url":
+					ch.BaseURL = &tc.value
+				case "param_override":
+					ch.ParamOverride = &tc.value
+				case "header_override":
+					ch.HeaderOverride = &tc.value
+				case "model_mapping":
+					ch.ModelMapping = &tc.value
+				}
+				assert.False(t, service.IsSupportedUpstreamBudgetChannel(&ch))
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				defer service.ReleaseChannelCredentialRequest(c)
+				_, err := service.BindChannelCredentialRequest(c, &ch, user.Id)
+				assert.Error(t, err)
+			})
+		}
+	}
 
 	budgetBody := map[string]any{
 		"enabled": true, "expected_revision": 0, "limit_micros": 1000,

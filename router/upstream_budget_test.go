@@ -1843,6 +1843,8 @@ func TestUpstreamBudgetManagedBailianValidatedHTTP(t *testing.T) {
 				Status:                common.ChannelStatusEnabled,
 				Models:                "qwen4-max",
 				BaseURL:               &base,
+				Setting:               common.GetPointer(bailianFormSetting),
+				OtherSettings:         bailianFormSettings,
 				UpstreamBudgetEnabled: true,
 			}
 			require.NoError(t, db.Create(&channelRow).Error)
