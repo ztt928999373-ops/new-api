@@ -7498,7 +7498,16 @@
     "Supplier statement filters": "Supplier statement filters",
     "YYYY-MM-DD HH:mm:ss": "YYYY-MM-DD HH:mm:ss",
     "Log ID": "Log ID",
-    "Log type": "Log type"
+    "Log type": "Log type",
+    "Bailian · {{model}} · One attempt in 30 minutes. Total and per-attempt limit: {{amount}}.": "Bailian · {{model}} · One attempt in 30 minutes. Total and per-attempt limit: {{amount}}.",
+    "Budget protection": "Budget protection",
+    "Budget protection is permanent, even after expiry. Saving does not enable the channel or send a request.": "Budget protection is permanent, even after expiry. Saving does not enable the channel or send a request.",
+    "Budget save not confirmed. Check the channel and refresh before trying again.": "Budget save not confirmed. Check the channel and refresh before trying again.",
+    "Configure budget": "Configure budget",
+    "Cost management requires channel sensitive-write permission.": "Cost management requires channel sensitive-write permission.",
+    "I verified the ceiling at CNY 10/30 per million input/output tokens for a 64/16 token plan. The channel is manually disabled with no pending requests.": "I verified the ceiling at CNY 10/30 per million input/output tokens for a 64/16 token plan. The channel is manually disabled with no pending requests.",
+    "Internal budget protection is not a supplier account hard limit. Supplier statements are read-only.": "Internal budget protection is not a supplier account hard limit. Supplier statements are read-only.",
+    "Request: up to {{bytes}} bytes. Output: up to {{tokens}} tokens. No streaming or thinking.": "Request: up to {{bytes}} bytes. Output: up to {{tokens}} tokens. No streaming or thinking."
   },
   "Secure credential": "Secure credential",
   "Prepare secure OpenAI channel": "Prepare secure OpenAI channel",

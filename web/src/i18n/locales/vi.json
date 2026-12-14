@@ -7498,7 +7498,16 @@
     "Supplier statement filters": "Supplier statement filters",
     "YYYY-MM-DD HH:mm:ss": "YYYY-MM-DD HH:mm:ss",
     "Log ID": "Log ID",
-    "Log type": "Log type"
+    "Log type": "Log type",
+    "Bailian · {{model}} · One attempt in 30 minutes. Total and per-attempt limit: {{amount}}.": "Bailian · {{model}} · Một lần thử trong 30 phút. Tổng ngân sách và giới hạn mỗi lần: {{amount}}.",
+    "Budget protection": "Bảo vệ ngân sách",
+    "Budget protection is permanent, even after expiry. Saving does not enable the channel or send a request.": "Bảo vệ ngân sách có hiệu lực vĩnh viễn, kể cả sau khi hết hạn. Lưu không bật kênh hay gửi yêu cầu tới mô hình.",
+    "Budget save not confirmed. Check the channel and refresh before trying again.": "Chưa xác nhận được ngân sách đã lưu. Hãy kiểm tra kênh và làm mới trước khi thử lại.",
+    "Configure budget": "Thiết lập ngân sách",
+    "Cost management requires channel sensitive-write permission.": "Quản lý chi phí yêu cầu quyền ghi cấu hình nhạy cảm của kênh.",
+    "I verified the ceiling at CNY 10/30 per million input/output tokens for a 64/16 token plan. The channel is manually disabled with no pending requests.": "Tôi đã kiểm tra hạn mức cho 64/16 token với giá 10/30 CNY mỗi triệu token vào/ra. Kênh đã tắt thủ công và không còn yêu cầu đang xử lý.",
+    "Internal budget protection is not a supplier account hard limit. Supplier statements are read-only.": "Ngân sách nội bộ không giới hạn phí thực tế của nhà cung cấp. Bảng kê chỉ để xem.",
+    "Request: up to {{bytes}} bytes. Output: up to {{tokens}} tokens. No streaming or thinking.": "Yêu cầu tối đa {{bytes}} byte, đầu ra tối đa {{tokens}} token. Không phát luồng hoặc suy luận."
   },
   "Secure credential": "Secure credential",
   "Prepare secure OpenAI channel": "Prepare secure OpenAI channel",

@@ -7498,7 +7498,16 @@
     "Supplier statement filters": "供应商账单筛选",
     "YYYY-MM-DD HH:mm:ss": "YYYY-MM-DD HH:mm:ss",
     "Log ID": "日志编号",
-    "Log type": "日志类型"
+    "Log type": "日志类型",
+    "Bailian · {{model}} · One attempt in 30 minutes. Total and per-attempt limit: {{amount}}.": "百煉 · {{model}} · 30 分鐘內最多嘗試一次。總預算和單次上限均為 {{amount}}。",
+    "Budget protection": "預算保護",
+    "Budget protection is permanent, even after expiry. Saving does not enable the channel or send a request.": "首次儲存後，頻道將永久納入預算保護，預算到期也不會退出。儲存不會啟用頻道或傳送模型請求。",
+    "Budget save not confirmed. Check the channel and refresh before trying again.": "無法確認預算是否已儲存。請先核對頻道並重新整理，避免重複送出。",
+    "Configure budget": "設定預算",
+    "Cost management requires channel sensitive-write permission.": "費用管理需要頻道敏感設定寫入權限。",
+    "I verified the ceiling at CNY 10/30 per million input/output tokens for a 64/16 token plan. The channel is manually disabled with no pending requests.": "我已按每百萬 Token 輸入 10 元、輸出 30 元核對上限（預計輸入 64、輸出 16）。頻道已手動停用，沒有處理中的請求。",
+    "Internal budget protection is not a supplier account hard limit. Supplier statements are read-only.": "平台內部預算無法限制供應商帳戶的實際扣費。供應商帳單僅供檢視。",
+    "Request: up to {{bytes}} bytes. Output: up to {{tokens}} tokens. No streaming or thinking.": "請求內容最多 {{bytes}} 位元組，輸出最多 {{tokens}} 個 Token。僅限非串流、非思考模式。"
   },
   "Secure credential": "安全凭据",
   "Prepare secure OpenAI channel": "准备安全 OpenAI 渠道",

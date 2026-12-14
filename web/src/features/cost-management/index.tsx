@@ -38,6 +38,7 @@ import { formatNumber } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { readBudget, readCostChannels, readStatements } from './api'
+import { PilotBudgetButton } from './pilot-budget-button'
 import { BudgetSummary, StatementList } from './sections'
 
 export function CostManagement() {
@@ -67,6 +68,7 @@ export function CostManagement() {
     retry: false,
     meta: { errorToast: false },
   })
+  const selected = channels.data?.items.find((item) => item.id === channelID)
   const budget = useQuery({
     queryKey: ['cost-management', user?.id, 'budget', channelID],
     queryFn: ({ signal }) => {
@@ -162,10 +164,10 @@ export function CostManagement() {
       <SectionPageLayout.Content>
         <div className='space-y-5 pb-6'>
           <Alert>
-            <AlertTitle>{t('Read-only cost oversight')}</AlertTitle>
+            <AlertTitle>{t('Budget protection')}</AlertTitle>
             <AlertDescription>
               {t(
-                'Internal budget protection is not a supplier account hard limit. No supplier account budget is connected. This page cannot modify budgets, reconcile bills or unfreeze channels.'
+                'Internal budget protection is not a supplier account hard limit. Supplier statements are read-only.'
               )}
             </AlertDescription>
           </Alert>
@@ -173,7 +175,7 @@ export function CostManagement() {
             <ErrorState
               title={t('Insufficient cost permissions')}
               description={t(
-                'Cost APIs require the existing channel sensitive-write permission. This read-only page does not grant it.'
+                'Cost management requires channel sensitive-write permission.'
               )}
             />
           ) : (
@@ -265,6 +267,21 @@ export function CostManagement() {
               {channelID !== null && !error && (
                 <>
                   {budgetView}
+                  {selected &&
+                    budget.data === null &&
+                    bills.isSuccess &&
+                    !invalidRange && (
+                      <PilotBudgetButton
+                        key={`${user?.id}:${selected.id}:${selected.name}`}
+                        channel={selected}
+                        userID={user?.id}
+                        busy={
+                          budget.isFetching ||
+                          channels.isFetching ||
+                          bills.isFetching
+                        }
+                      />
+                    )}
                   <section
                     className='space-y-3'
                     aria-label={t('Supplier statement filters')}
