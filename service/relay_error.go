@@ -18,6 +18,9 @@ import (
 // DecideRelayRetry is the single retry decision for relay attempts. The reason
 // is recorded in the request policy decision events of the log details.
 func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) PolicyDecision {
+	if c.GetBool(UpstreamBudgetManagedKey) && c.Request != nil && c.Request.URL.Path == "/v1/responses" {
+		return PolicyDecision{Action: "stop", Reason: "managed_responses_attempt_limit", Source: "system"}
+	}
 	if c.GetBool("bailian_pilot_no_retry") {
 		return PolicyDecision{Action: "stop", Reason: "pilot_attempt_limit", Source: "system"}
 	}

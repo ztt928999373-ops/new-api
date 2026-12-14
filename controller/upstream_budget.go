@@ -82,7 +82,12 @@ func ConfigureUpstreamBudget(c *gin.Context) {
 		return
 	}
 	input.ChannelID = id
-	if ch.Type == constant.ChannelTypeAli {
+	if input.Provider == model.ResponsesBudgetProvider {
+		if input.Enabled && (!service.ManagedResponsesChannel(&ch) || input.Model != ch.Models) {
+			c.JSON(400, gin.H{"success": false, "code": "UPSTREAM_BUDGET_UNSUPPORTED"})
+			return
+		}
+	} else if ch.Type == constant.ChannelTypeAli {
 		input.Provider = service.UpstreamBudgetProviderBailian
 	} else {
 		input.Provider = service.UpstreamBudgetProviderOpenAI
