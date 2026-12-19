@@ -2,9 +2,11 @@
 package service
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -26,9 +28,22 @@ func admitManagedResponses(c *gin.Context, req *http.Request, ch *model.Channel,
 	if !ok || binding.lease == nil || binding.reference != ch.CredentialRef || binding.lease.Context().Err() != nil {
 		return false
 	}
+	if binding.channelID != ch.Id || binding.origin != ch.GetBaseURL() {
+		return false
+	}
+	// Never forward a different supplier's bearer, even via a second header.
+	for name := range req.Header {
+		if strings.EqualFold(name, "Authorization") && name != "Authorization" {
+			return false
+		}
+	}
+	auth := req.Header.Values("Authorization")
+	if len(auth) != 1 || sha256.Sum256([]byte(auth[0])) != binding.authorization {
+		return false
+	}
 	limits, _ := c.Get("token_model_limit")
 	models, _ := limits.(map[string]bool)
-	return c.GetInt("token_id") > 0 && !c.GetBool("token_unlimited_quota") && c.GetBool("token_model_limit_enabled") && len(models) == 1 && models[p.Model] &&
+	return c.GetInt("token_id") > 0 && !c.GetBool("token_unlimited_quota") && c.GetBool("token_model_limit_enabled") && models[p.Model] &&
 		common.GetContextKeyString(c, constant.ContextKeyUsingGroup) == ch.Group && common.GetContextKeyString(c, constant.ContextKeyTokenGroup) == ch.Group &&
 		!common.GetContextKeyBool(c, constant.ContextKeyTokenCrossGroupRetry)
 }

@@ -3,9 +3,12 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -219,12 +222,71 @@ func acquireChannelForRequest(ctx context.Context, ch *model.Channel, userID int
 }
 
 type channelRequestLease struct {
-	lease     *credentials.Lease
-	parent    context.Context
-	reference string
+	lease         *credentials.Lease
+	parent        context.Context
+	reference     string
+	channelID     int
+	origin        string
+	authorization [sha256.Size]byte
 }
 
 const channelRequestLeaseKey = "supplier_credential_request_lease"
+
+// The operator mounts a read-only directory and atomically replaces the file.
+// Each line pins one channel ID, credential metadata ID (never a key), and
+// exact HTTPS origin. Reload before acquiring a lease and again before sending:
+// approving B never authorizes changing A's destination to B.
+var responsesOrigin = regexp.MustCompile(`^https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+var responsesCredentialID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func approvedResponsesBinding(ch *model.Channel) bool {
+	single := os.Getenv("MANAGED_RESPONSES_ORIGIN")
+	path, configured := os.LookupEnv("MANAGED_RESPONSES_BINDINGS_FILE")
+	if !configured {
+		return responsesOrigin.MatchString(single) && single == ch.GetBaseURL()
+	}
+	if single != "" || !filepath.IsAbs(path) {
+		return false
+	}
+	const maxSize = 64 << 10
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxSize {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil || len(data) > maxSize {
+		return false
+	}
+	ids, refs := make(map[int]bool), make(map[string]bool)
+	matched := false
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) != 3 {
+			return false
+		}
+		id, err := strconv.Atoi(fields[0])
+		ref, origin := fields[1], fields[2]
+		if err != nil || id <= 0 || strconv.Itoa(id) != fields[0] || ids[id] || refs[ref] {
+			return false
+		}
+		if !responsesCredentialID.MatchString(ref) || !responsesOrigin.MatchString(origin) {
+			return false
+		}
+		ids[id], refs[ref] = true, true
+		if id == ch.Id && ref == ch.CredentialRef && origin == ch.GetBaseURL() {
+			matched = true
+		}
+	}
+	return matched
+}
 
 // ManagedResponsesChannel requires an independently approved HTTPS origin.
 // Absent configuration leaves this path closed, including for existing pilots.
@@ -232,13 +294,8 @@ func ManagedResponsesChannel(ch *model.Channel) bool {
 	if ch == nil || ch.CredentialRef == "" || ch.Key != "" || ch.ChannelInfo.IsMultiKey || !credentials.OpenAIManagedConfiguration(*ch) {
 		return false
 	}
-	origin := os.Getenv("MANAGED_RESPONSES_ORIGIN")
-	u, err := url.Parse(origin)
-	if err != nil || u.Hostname() == "" || origin != "https://"+u.Hostname() || ch.GetBaseURL() != origin {
-		return false
-	}
-	return ch.Models != "" && !strings.Contains(ch.Models, ",") && ch.GetModelMapping() == "" &&
-		ch.Group != "" && ch.Group != "auto" && !strings.Contains(ch.Group, ",")
+	return ch.BaseURL != nil && *ch.BaseURL != "" && ch.Models != "" && !strings.Contains(ch.Models, ",") && ch.GetModelMapping() == "" &&
+		ch.Group != "" && ch.Group != "auto" && !strings.Contains(ch.Group, ",") && approvedResponsesBinding(ch)
 }
 
 // BindChannelCredentialRequest is the runtime entry point. Retries first release
@@ -271,7 +328,12 @@ func BindChannelCredentialRequest(c *gin.Context, ch *model.Channel, userID int)
 			c.Set("bailian_pilot_no_retry", true)
 			c.Set("bailian_managed_channel", true)
 		}
-		c.Set(channelRequestLeaseKey, channelRequestLease{lease: lease, parent: parent, reference: ch.CredentialRef})
+		binding := channelRequestLease{lease: lease, parent: parent, reference: ch.CredentialRef}
+		if c.Request.URL.Path == "/v1/responses" {
+			binding.channelID, binding.origin = ch.Id, ch.GetBaseURL()
+			binding.authorization = sha256.Sum256([]byte("Bearer " + copy.Key))
+		}
+		c.Set(channelRequestLeaseKey, binding)
 		c.Request = c.Request.WithContext(lease.Context())
 	}
 	return copy, nil
