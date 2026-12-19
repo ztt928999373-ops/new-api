@@ -2144,6 +2144,110 @@ func TestUpstreamBudgetManagedBailianKeyAdmission(t *testing.T) {
 	}
 }
 
+func TestUpstreamBudgetManagedMultiModel(t *testing.T) {
+	for _, kind := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(kind, func(t *testing.T) {
+			db := setupUpstreamBudgetDB(t, kind)
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
+			}
+			const origin = "https://multi.invalid"
+			t.Setenv("MANAGED_RESPONSES_ORIGIN", origin)
+			ch := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "synthetic-multi", CredentialRef: installBudgetTestCredential(t, db, 1), Models: "primary,extra,unpriced,uncapped", Group: "default", BaseURL: common.GetPointer(origin), Status: common.ChannelStatusManuallyDisabled}
+			require.NoError(t, db.Create(&ch).Error)
+			t.Cleanup(func() {
+				require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.UpstreamCostReservation{}).Error)
+				require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.UpstreamBudget{}).Error)
+				require.NoError(t, db.Delete(&ch).Error)
+			})
+			policy := model.UpstreamBudget{ChannelID: ch.Id, Provider: model.ResponsesBudgetProvider, Enabled: true, LimitMicros: 40, AttemptCeilingMicros: 10, Model: "primary", MaxRequestBytes: 4096, MaxOutputTokens: 64, ValidUntil: time.Now().Unix() + 3600, CeilingConfirmed: true, CostBasisHash: strings.Repeat("a", 64)}
+			require.NoError(t, model.ConfigureUpstreamBudget(t.Context(), db, policy, 0))
+			policy.Revision = 1
+			legacy, err := model.ReserveUpstreamCost(t.Context(), db, policy)
+			require.NoError(t, err)
+			policy.HeldMicros = 10
+			// Recreate the single-model schema of #91 with an open reservation.
+			require.NoError(t, db.Migrator().DropColumn(&model.UpstreamBudget{}, "additional_model_ceilings"))
+			require.False(t, db.Migrator().HasColumn(&model.UpstreamBudget{}, "additional_model_ceilings"))
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
+			}
+			var upgraded model.UpstreamBudget
+			require.NoError(t, db.First(&upgraded, "channel_id = ?", ch.Id).Error)
+			require.Equal(t, policy, upgraded)
+			var preserved model.UpstreamCostReservation
+			require.NoError(t, db.First(&preserved, "id = ?", legacy.ID).Error)
+			require.Equal(t, legacy, preserved)
+			require.True(t, db.Migrator().HasIndex(&model.UpstreamCostReservation{}, "ChannelID"))
+			require.True(t, db.Migrator().HasIndex(&model.UpstreamCostReservation{}, "RequestID"))
+			require.True(t, db.Migrator().HasIndex(&model.UpstreamCostReservation{}, "State"))
+			require.Error(t, db.Create(&upgraded).Error)
+			require.Error(t, db.Create(&preserved).Error)
+			for _, limits := range []model.AdditionalModelCeilings{{"primary": 5}, {"extra": 0}, {"extra": -1}, {"extra": 41}, {"*": 1}, {"a,b": 1}} {
+				policy.AdditionalModelCeilings = limits
+				require.ErrorIs(t, model.ConfigureUpstreamBudget(t.Context(), db, policy, 1), model.ErrUpstreamBudget)
+			}
+			policy.AdditionalModelCeilings = model.AdditionalModelCeilings{"extra": 20, "unpriced": 15}
+			require.NoError(t, model.ConfigureUpstreamBudget(t.Context(), db, policy, 1))
+			policy.Revision = 2
+			var current model.UpstreamBudget
+			require.NoError(t, db.First(&current, "channel_id = ?", ch.Id).Error)
+			require.Equal(t, policy, current)
+			forged := current
+			forged.AdditionalModelCeilings = model.AdditionalModelCeilings{"extra": 1}
+			_, err = model.ReserveUpstreamModelCost(t.Context(), db, forged, "extra")
+			require.ErrorIs(t, err, model.ErrUpstreamBudget)
+			require.NoError(t, db.Model(&ch).Update("status", common.ChannelStatusEnabled).Error)
+			require.NoError(t, db.First(&ch, ch.Id).Error)
+			prices := ratio_setting.ModelPrice2JSONString()
+			t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices)) })
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"primary":1,"extra":1,"uncapped":1}`))
+			attempt := func(selected, bodyModel, allowed string) error {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				c.Set("original_model", selected)
+				c.Set("token_id", 1)
+				c.Set("token_model_limit_enabled", true)
+				c.Set("token_model_limit", map[string]bool{allowed: true})
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, ch.Group)
+				common.SetContextKey(c, constant.ContextKeyTokenGroup, ch.Group)
+				bound, err := service.BindChannelCredentialRequest(c, &ch, 1)
+				if err != nil {
+					return err
+				}
+				defer service.ReleaseChannelCredentialRequest(c)
+				req, err := http.NewRequest(http.MethodPost, origin+"/v1/responses", strings.NewReader(fmt.Sprintf(`{"input":"hi","model":%q}`, bodyModel)))
+				require.NoError(t, err)
+				req.Header.Set("Authorization", "Bearer "+bound.Key)
+				a, err := service.BeginUpstreamBudget(c, req, ch.Id, ch.Type)
+				if err == nil {
+					require.NotNil(t, a)
+					a.Finish()
+				}
+				return err
+			}
+			require.Error(t, attempt("uncapped", "uncapped", "uncapped"))
+			require.Error(t, attempt("unpriced", "unpriced", "unpriced"))
+			require.Error(t, attempt("extra", "extra", "primary"))
+			require.Error(t, attempt("primary", "extra", "primary"))
+			require.NoError(t, attempt("extra", "extra", "extra"))
+			require.Error(t, attempt("extra", "extra", "extra"))
+			require.NoError(t, attempt("primary", "primary", "primary"))
+			require.Error(t, attempt("primary", "primary", "primary"))
+			policy.LimitMicros, policy.AdditionalModelCeilings = 100, nil
+			require.NoError(t, model.ConfigureUpstreamBudget(t.Context(), db, policy, 2))
+			_, err = model.ReserveUpstreamModelCost(t.Context(), db, current, "extra")
+			require.ErrorIs(t, err, model.ErrUpstreamBudget)
+			require.Error(t, attempt("extra", "extra", "extra"))
+			var cleared model.UpstreamBudget
+			require.NoError(t, db.First(&cleared, "channel_id = ?", ch.Id).Error)
+			assert.Nil(t, cleared.AdditionalModelCeilings)
+			assert.EqualValues(t, 30, cleared.ChargedMicros)
+			assert.EqualValues(t, 10, cleared.HeldMicros)
+		})
+	}
+}
+
 func TestUpstreamBudgetManagedResponses(t *testing.T) {
 	for _, kind := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(kind, func(t *testing.T) {
@@ -2232,7 +2336,13 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyTokenGroup, ch.Group)
 			common.SetContextKey(c, constant.ContextKeyUsingGroup, ch.Group)
 			defer service.ReleaseChannelCredentialRequest(c)
+			if kind != "sqlite" {
+				prices := ratio_setting.ModelPrice2JSONString()
+				t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices)) })
+				require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"synthetic-model":1,"synthetic-second":1,"synthetic-third":1}`))
+			}
 			for _, candidate := range channels {
+				c.Set("original_model", candidate.Models)
 				bound, err := service.BindChannelCredentialRequest(c, &candidate, 1)
 				require.NoError(t, err)
 				input := "hi"
@@ -2287,6 +2397,9 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, channels []model.Chann
 	}
 	old := config.GlobalConfig.ExportAllConfigs()
 	modes, expressions := map[string]string{}, map[string]string{}
+	const extra = "synthetic-extra"
+	modes[extra] = "tiered_expr"
+	expressions[extra] = `tier("base", p * 2 + cr * 1 + c * 4)`
 	for _, candidate := range channels {
 		modes[candidate.Models] = "tiered_expr"
 		expressions[candidate.Models] = `tier("base", p * 2 + cr * 1 + c * 4)`
@@ -2496,4 +2609,36 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, channels []model.Chann
 		assert.EqualValues(t, 10, saved.ChargedMicros)
 		assert.Zero(t, saved.HeldMicros)
 	}
+
+	// The original channel has eight micros left after reconciliation. A second
+	// model on the same channel can use exactly those eight, but not the primary cap.
+	policy.AdditionalModelCeilings = model.AdditionalModelCeilings{extra: 8}
+	require.NoError(t, model.ConfigureUpstreamBudget(t.Context(), db, policy, policy.Revision))
+	require.NoError(t, db.Model(&ch).Updates(map[string]any{"models": ch.Models + "," + extra, "status": common.ChannelStatusEnabled}).Error)
+	require.NoError(t, ch.UpdateAbilities(nil))
+	alternative := strings.Replace(first, "synthetic-model", extra, 1)
+	require.GreaterOrEqual(t, send(alternative).Code, 400, "key has not been granted the additional model")
+	require.NoError(t, db.Model(&token).Update("model_limits", ch.Models).Error)
+	additionalSends := 0
+	client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+		additionalSends++
+		require.Equal(t, ch.GetBaseURL()+"/v1/responses", req.URL.String())
+		require.True(t, req.Header.Get("Authorization") == "Bearer synthetic-budget-supplier")
+		var payload struct {
+			Model string `json:"model"`
+		}
+		require.NoError(t, common.DecodeJson(req.Body, &payload))
+		require.Equal(t, extra, payload.Model)
+		terminal := `{"type":"response.completed","response":{"status":"completed","model":"synthetic-extra","usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}`
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + terminal + "\n\n"))}, nil
+	})
+	require.GreaterOrEqual(t, send(first).Code, 400)
+	w := send(alternative)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "response.completed")
+	require.GreaterOrEqual(t, send(alternative).Code, 400)
+	require.Equal(t, 1, additionalSends)
+	require.NoError(t, db.First(&policy, "channel_id = ?", ch.Id).Error)
+	assert.EqualValues(t, 40, policy.ChargedMicros)
+	assert.Zero(t, policy.HeldMicros)
 }

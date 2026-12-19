@@ -51,12 +51,12 @@ func OpenAIManagedConfiguration(ch model.Channel) bool {
 			}
 		}
 	}
-	// Accept the current form's inert defaults, not arbitrary JSON configuration.
+	// Only model discovery may be active in OtherSettings. Other fields must be inert form defaults.
 	configurations := []string{ch.OtherSettings}
 	if ch.Setting != nil {
 		configurations = append(configurations, *ch.Setting)
 	}
-	for _, raw := range configurations {
+	for index, raw := range configurations {
 		if raw == "" {
 			continue
 		}
@@ -66,7 +66,7 @@ func OpenAIManagedConfiguration(ch model.Channel) bool {
 		}
 		for key, value := range fields {
 			switch key {
-			case "force_format", "thinking_to_content", "pass_through_body_enabled", "responses_websocket_enabled", "system_prompt_override", "allow_service_tier", "disable_store", "allow_safety_identifier", "allow_include_obfuscation", "allow_inference_geo", "disable_task_polling_sleep", "upstream_model_update_check_enabled", "upstream_model_update_auto_sync_enabled":
+			case "force_format", "thinking_to_content", "pass_through_body_enabled", "responses_websocket_enabled", "system_prompt_override", "allow_service_tier", "disable_store", "allow_safety_identifier", "allow_include_obfuscation", "allow_inference_geo", "disable_task_polling_sleep":
 				if value != false {
 					return false
 				}
@@ -74,13 +74,23 @@ func OpenAIManagedConfiguration(ch model.Channel) bool {
 				if value != "" {
 					return false
 				}
-			case "upstream_model_update_ignored_models", "upstream_model_update_last_detected_models":
-				items, ok := value.([]any)
-				if !ok || len(items) != 0 {
+			case "upstream_model_update_check_enabled", "upstream_model_update_auto_sync_enabled":
+				if _, ok := value.(bool); index != 0 || !ok {
 					return false
 				}
+			case "upstream_model_update_ignored_models", "upstream_model_update_last_detected_models", "upstream_model_update_last_removed_models":
+				items, ok := value.([]any)
+				if index != 0 || !ok || len(items) > 1024 {
+					return false
+				}
+				for _, item := range items {
+					if name, ok := item.(string); !ok || len(name) > 256 || strings.ContainsAny(name, ",\r\n") {
+						return false
+					}
+				}
 			case "upstream_model_update_last_check_time":
-				if value != float64(0) {
+				n, ok := value.(float64)
+				if index != 0 || !ok || n < 0 || n > 1<<53 || n != float64(int64(n)) {
 					return false
 				}
 			default:

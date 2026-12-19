@@ -47,6 +47,32 @@ func rejectUnsupportedManagedChannelOperation(c *gin.Context) {
 		c.Next()
 		return
 	}
+	// Catalog operations have dedicated, per-channel managed admission. No
+	// other legacy probes or key operations inherit this exception.
+	if c.Request.Method == http.MethodGet && route == "/fetch_models/:id" {
+		c.Next()
+		return
+	}
+	if c.Request.Method == http.MethodPost {
+		switch route {
+		case "/upstream_updates/detect", "/upstream_updates/apply", "/upstream_updates/detect_all", "/upstream_updates/apply_all":
+			c.Next()
+			return
+		case "/fetch_models":
+			var preview struct {
+				Type      int `json:"type"`
+				ChannelID int `json:"channel_id"`
+			}
+			if c.ShouldBindBodyWith(&preview, binding.JSON) != nil {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid request"})
+				return
+			}
+			if preview.Type == constant.ChannelTypeOpenAI && preview.ChannelID == 0 {
+				c.Next()
+				return
+			}
+		}
+	}
 	if strings.HasPrefix(route, "/credentials") {
 		c.Next()
 		return

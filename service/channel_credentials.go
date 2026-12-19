@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -227,6 +228,7 @@ type channelRequestLease struct {
 	reference     string
 	channelID     int
 	origin        string
+	modelName     string
 	authorization [sha256.Size]byte
 }
 
@@ -240,6 +242,12 @@ var responsesOrigin = regexp.MustCompile(`^https://(?:[a-z0-9](?:[a-z0-9-]{0,61}
 var responsesCredentialID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 func approvedResponsesBinding(ch *model.Channel) bool {
+	return approvedResponsesTarget(ch, false)
+}
+
+// A create-form preview uses only the operator-supplied key; it never resolves
+// an existing binding by origin alone. Saved credentials always require an exact match.
+func approvedResponsesTarget(ch *model.Channel, preview bool) bool {
 	single := os.Getenv("MANAGED_RESPONSES_ORIGIN")
 	path, configured := os.LookupEnv("MANAGED_RESPONSES_BINDINGS_FILE")
 	if !configured {
@@ -281,7 +289,7 @@ func approvedResponsesBinding(ch *model.Channel) bool {
 			return false
 		}
 		ids[id], refs[ref] = true, true
-		if id == ch.Id && ref == ch.CredentialRef && origin == ch.GetBaseURL() {
+		if origin == ch.GetBaseURL() && (preview || (id == ch.Id && ref == ch.CredentialRef)) {
 			matched = true
 		}
 	}
@@ -294,25 +302,41 @@ func ManagedResponsesChannel(ch *model.Channel) bool {
 	if ch == nil || ch.CredentialRef == "" || ch.Key != "" || ch.ChannelInfo.IsMultiKey || !credentials.OpenAIManagedConfiguration(*ch) {
 		return false
 	}
-	return ch.BaseURL != nil && *ch.BaseURL != "" && ch.Models != "" && !strings.Contains(ch.Models, ",") && ch.GetModelMapping() == "" &&
+	for name := range strings.SplitSeq(ch.Models, ",") {
+		if !model.ValidResponsesModelID(name) {
+			return false
+		}
+	}
+	return ch.BaseURL != nil && *ch.BaseURL != "" && ch.GetModelMapping() == "" &&
 		ch.Group != "" && ch.Group != "auto" && !strings.Contains(ch.Group, ",") && approvedResponsesBinding(ch)
+}
+
+// Revoking an origin must not turn a commercial supplier into an unbudgeted
+// Chat or playground channel. Keep the original OpenAI pilot separate.
+func managedSupplierRequiresResponses(ch *model.Channel) bool {
+	return ch.Type == constant.ChannelTypeOpenAI && ch.CredentialRef != "" &&
+		strings.HasPrefix(strings.ToLower(ch.GetBaseURL()), "https://") && ch.GetBaseURL() != "https://api.openai.com"
 }
 
 // BindChannelCredentialRequest is the runtime entry point. Retries first release
 // the previous lease and restore its parent context; they never reuse plaintext.
 func BindChannelCredentialRequest(c *gin.Context, ch *model.Channel, userID int) (*model.Channel, error) {
 	ReleaseChannelCredentialRequest(c)
-	if c.Request == nil {
+	if c.Request == nil || ch == nil {
 		return nil, credentialcrypto.ErrUnavailable
 	}
 	switch c.Request.URL.Path {
 	case "/v1/chat/completions", "/pg/chat/completions":
+		if managedSupplierRequiresResponses(ch) {
+			return nil, credentialcrypto.ErrUnavailable
+		}
 	case "/v1/responses":
 		if c.Request.Method != http.MethodPost || !ManagedResponsesChannel(ch) || !ch.UpstreamBudgetEnabled || model.DB == nil {
 			return nil, credentialcrypto.ErrUnavailable
 		}
+		name := c.GetString("original_model")
 		var policy model.UpstreamBudget
-		if model.DB.WithContext(c.Request.Context()).First(&policy, "channel_id = ?", ch.Id).Error != nil || policy.Provider != model.ResponsesBudgetProvider || !policy.Enabled || policy.Model != ch.Models {
+		if !slices.Contains(ch.GetModels(), name) || model.DB.WithContext(c.Request.Context()).First(&policy, "channel_id = ?", ch.Id).Error != nil || !policy.CanFundResponse(name) {
 			return nil, credentialcrypto.ErrUnavailable
 		}
 	default:
@@ -330,7 +354,7 @@ func BindChannelCredentialRequest(c *gin.Context, ch *model.Channel, userID int)
 		}
 		binding := channelRequestLease{lease: lease, parent: parent, reference: ch.CredentialRef}
 		if c.Request.URL.Path == "/v1/responses" {
-			binding.channelID, binding.origin = ch.Id, ch.GetBaseURL()
+			binding.channelID, binding.origin, binding.modelName = ch.Id, ch.GetBaseURL(), c.GetString("original_model")
 			binding.authorization = sha256.Sum256([]byte("Bearer " + copy.Key))
 		}
 		c.Set(channelRequestLeaseKey, binding)
