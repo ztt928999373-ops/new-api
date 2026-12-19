@@ -40,6 +40,7 @@ func TestTokenCountMetaCountsAgentLoopContent(t *testing.T) {
 		{
 			name: "responses",
 			raw: `{"model":"m","instructions":"Be brief.\nUse tools.","input":[
+				{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"inline_lookup"}]}]},
 				{"type":"message","role":"user","content":[{"type":"input_text","text":"show main.go"}]},
 				{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reading it now."}]},
 				{"type":"function_call","call_id":"c1","name":"read_file","arguments":"{\"path\":\"main.go\"}"},
@@ -47,7 +48,7 @@ func TestTokenCountMetaCountsAgentLoopContent(t *testing.T) {
 				{"type":"custom_tool_call","call_id":"c2","name":"apply_patch","input":"*** Begin Patch"},
 				{"type":"custom_tool_call_output","call_id":"c2","output":[{"type":"input_text","text":"Done!"}]}]}`,
 			request:  &OpenAIResponsesRequest{},
-			contains: []string{"Be brief.\nUse tools.", "Reading it now.", "read_file", `{"path":"main.go"}`, toolOutput, "apply_patch", "*** Begin Patch", "Done!"},
+			contains: []string{"Be brief.\nUse tools.", "Reading it now.", "inline_lookup", "read_file", `{"path":"main.go"}`, toolOutput, "apply_patch", "*** Begin Patch", "Done!"},
 		},
 		{
 			name: "claude",

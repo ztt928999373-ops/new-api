@@ -2,9 +2,11 @@
 package service
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -26,9 +28,22 @@ func admitManagedResponses(c *gin.Context, req *http.Request, ch *model.Channel,
 	if !ok || binding.lease == nil || binding.reference != ch.CredentialRef || binding.lease.Context().Err() != nil {
 		return false
 	}
+	if binding.channelID != ch.Id || binding.origin != ch.GetBaseURL() {
+		return false
+	}
+	// Never forward a different supplier's bearer, even via a second header.
+	for name := range req.Header {
+		if strings.EqualFold(name, "Authorization") && name != "Authorization" {
+			return false
+		}
+	}
+	auth := req.Header.Values("Authorization")
+	if len(auth) != 1 || sha256.Sum256([]byte(auth[0])) != binding.authorization {
+		return false
+	}
 	limits, _ := c.Get("token_model_limit")
 	models, _ := limits.(map[string]bool)
-	return c.GetInt("token_id") > 0 && !c.GetBool("token_unlimited_quota") && c.GetBool("token_model_limit_enabled") && len(models) == 1 && models[p.Model] &&
+	return c.GetInt("token_id") > 0 && !c.GetBool("token_unlimited_quota") && c.GetBool("token_model_limit_enabled") && models[p.Model] &&
 		common.GetContextKeyString(c, constant.ContextKeyUsingGroup) == ch.Group && common.GetContextKeyString(c, constant.ContextKeyTokenGroup) == ch.Group &&
 		!common.GetContextKeyBool(c, constant.ContextKeyTokenCrossGroupRetry)
 }
@@ -66,49 +81,38 @@ func boundResponsesRequest(fields map[string]json.RawMessage, p model.UpstreamBu
 			return false
 		}
 	}
-	if raw, ok := fields["tools"]; ok {
-		var tools []map[string]json.RawMessage
-		if common.Unmarshal(raw, &tools) != nil || tools == nil {
-			return false
-		}
-		for _, tool := range tools {
-			var kind string
-			if common.Unmarshal(tool["type"], &kind) != nil || (kind != "function" && kind != "custom") {
-				return false
-			}
-		}
-		encoded, err := common.Marshal(tools)
-		if err != nil {
-			return false
-		}
-		fields["tools"] = encoded
-	}
-	var input any
-	if common.Unmarshal(fields["input"], &input) != nil {
+	if fields["tools"] != nil && !boundLocalTools(fields, true) {
 		return false
 	}
-	if _, text := input.(string); text {
+	if common.GetJsonType(fields["input"]) == "string" {
 		return true
 	}
-	items, ok := input.([]any)
-	if !ok || len(items) == 0 {
+	var items []map[string]json.RawMessage
+	if common.Unmarshal(fields["input"], &items) != nil || len(items) == 0 {
 		return false
 	}
-	for _, raw := range items {
-		item, ok := raw.(map[string]any)
-		if !ok {
-			return false
-		}
-		switch item["type"] {
-		case nil, "message":
-			if !responsesTextContent(item["content"]) {
+	for _, item := range items {
+		switch string(item["type"]) {
+		case "", `"message"`:
+			if !boundResponsesText(item, "content") {
 				return false
 			}
-		case "function_call_output", "custom_tool_call_output":
-			if !responsesTextContent(item["output"]) {
+		case `"function_call_output"`, `"custom_tool_call_output"`:
+			if !boundResponsesText(item, "output") {
 				return false
 			}
-		case "function_call", "custom_tool_call", "reasoning":
+		case `"additional_tools"`:
+			if string(item["role"]) != `"developer"` || !boundLocalTools(item, true) {
+				return false
+			}
+			for key := range item {
+				switch key {
+				case "type", "id", "role", "tools":
+				default:
+					return false
+				}
+			}
+		case `"function_call"`, `"custom_tool_call"`, `"reasoning"`:
 		default:
 			return false
 		}
@@ -122,19 +126,54 @@ func boundResponsesRequest(fields map[string]json.RawMessage, p model.UpstreamBu
 	return true
 }
 
-func responsesTextContent(content any) bool {
-	if _, ok := content.(string); ok {
-		return true
-	}
-	parts, ok := content.([]any)
-	if !ok {
+// Codex sends client tools either at the top level or in additional_tools.
+// A namespace may group local leaves, never another namespace or hosted tool.
+func boundLocalTools(parent map[string]json.RawMessage, allowNamespace bool) bool {
+	var tools []map[string]json.RawMessage
+	if common.Unmarshal(parent["tools"], &tools) != nil || tools == nil || (!allowNamespace && len(tools) == 0) {
 		return false
 	}
-	for _, part := range parts {
-		obj, ok := part.(map[string]any)
-		if !ok || (obj["type"] != "input_text" && obj["type"] != "output_text") {
+	for _, tool := range tools {
+		switch string(tool["type"]) {
+		case `"function"`, `"custom"`:
+			if tool["tools"] != nil {
+				return false
+			}
+		case `"namespace"`:
+			if !allowNamespace || !boundLocalTools(tool, false) {
+				return false
+			}
+		default:
 			return false
 		}
 	}
+	encoded, err := common.Marshal(tools)
+	if err != nil {
+		return false
+	}
+	parent["tools"] = encoded
+	return true
+}
+
+func boundResponsesText(item map[string]json.RawMessage, field string) bool {
+	if common.GetJsonType(item[field]) == "string" {
+		return true
+	}
+	var parts []map[string]json.RawMessage
+	if common.Unmarshal(item[field], &parts) != nil || parts == nil {
+		return false
+	}
+	for _, part := range parts {
+		switch string(part["type"]) {
+		case `"input_text"`, `"output_text"`:
+		default:
+			return false
+		}
+	}
+	encoded, err := common.Marshal(parts)
+	if err != nil {
+		return false
+	}
+	item[field] = encoded
 	return true
 }

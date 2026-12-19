@@ -2159,6 +2159,11 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 				require.NoError(t, db.Delete(&ch).Error)
 			})
 			p := model.UpstreamBudget{ChannelID: ch.Id, Provider: model.ResponsesBudgetProvider, Enabled: true, LimitMicros: 40, AttemptCeilingMicros: 10, Model: ch.Models, MaxRequestBytes: 4096, MaxOutputTokens: 64, ValidUntil: time.Now().Unix() + 3600, CeilingConfirmed: true, CostBasisHash: strings.Repeat("a", 64)}
+			oversize := p
+			oversize.MaxRequestBytes = (2 << 20) + 1
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(t.Context(), db, oversize, 0), model.ErrUpstreamBudget)
+			oversize.Provider, oversize.MaxRequestBytes = "openai", (1<<20)+1
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(t.Context(), db, oversize, 0), model.ErrUpstreamBudget)
 			require.NoError(t, model.ConfigureUpstreamBudget(t.Context(), db, p, 0))
 			legacy := p
 			legacy.Provider = "openai"
@@ -2169,44 +2174,128 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 			require.NoError(t, db.Model(&pilot).Update("status", common.ChannelStatusManuallyDisabled).Error)
 			require.NoError(t, db.Model(&ch).Update("status", common.ChannelStatusEnabled).Error)
 			require.NoError(t, db.First(&ch, ch.Id).Error)
-			if kind == "sqlite" {
-				testManagedResponsesRelay(t, db, ch)
-				return
+			require.True(t, service.ManagedResponsesChannel(&ch))
+			channels := []model.Channel{ch}
+			bindings := fmt.Sprintf("%d %s %s\n", ch.Id, ch.CredentialRef, origin)
+			store := service.ConfiguredCredentialStore()
+			for _, name := range []string{"second", "third"} {
+				head, err := store.Create(t.Context(), credentials.Principal{TenantID: "default", UserID: "1", PlatformOperator: true}, true, "openai", "channel_key_bundle", "relay", []byte("synthetic-"+name))
+				require.NoError(t, err)
+				next := model.Channel{Type: ch.Type, Name: name, CredentialRef: head.ID, Status: common.ChannelStatusManuallyDisabled, Models: "synthetic-" + name, Group: ch.Group, BaseURL: common.GetPointer("https://" + name + ".invalid")}
+				require.NoError(t, db.Create(&next).Error)
+				t.Cleanup(func() {
+					require.NoError(t, db.Where("channel_id = ?", next.Id).Delete(&model.UpstreamCostReservation{}).Error)
+					require.NoError(t, db.Where("channel_id = ?", next.Id).Delete(&model.UpstreamBudget{}).Error)
+					require.NoError(t, db.Delete(&next).Error)
+				})
+				policy := p
+				policy.ChannelID, policy.Model, policy.LimitMicros = next.Id, next.Models, 10
+				if name == "third" {
+					policy.MaxRequestBytes = 2 << 20
+				}
+				require.NoError(t, model.ConfigureUpstreamBudget(t.Context(), db, policy, 0))
+				require.NoError(t, db.Model(&next).Update("status", common.ChannelStatusEnabled).Error)
+				require.NoError(t, db.First(&next, next.Id).Error)
+				channels = append(channels, next)
+				bindings += fmt.Sprintf("%d %s %s\n", next.Id, next.CredentialRef, next.GetBaseURL())
 			}
+			path := filepath.Join(t.TempDir(), "bindings")
+			t.Setenv("MANAGED_RESPONSES_BINDINGS_FILE", path)
+			require.NoError(t, os.WriteFile(path, []byte(bindings), 0600))
+			require.False(t, service.ManagedResponsesChannel(&ch), "ambiguous configuration")
+			t.Setenv("MANAGED_RESPONSES_ORIGIN", "")
+			for _, candidate := range channels {
+				require.True(t, service.ManagedResponsesChannel(&candidate))
+			}
+			for _, bad := range []string{
+				"", bindings + bindings, bindings + "1001 " + ch.CredentialRef + " https://duplicate.invalid", bindings + "bad",
+				strings.Replace(bindings, channels[1].GetBaseURL(), "https://example.invalid/path", 1),
+				strings.Replace(bindings, channels[1].GetBaseURL(), "http://example.invalid", 1),
+				strings.Replace(bindings, channels[1].GetBaseURL(), "https://*.invalid", 1),
+				bindings + strings.Repeat(" ", 65537),
+			} {
+				require.NoError(t, os.WriteFile(path, []byte(bad), 0600))
+				require.False(t, service.ManagedResponsesChannel(&ch))
+			}
+			require.NoError(t, os.WriteFile(path, []byte(bindings), 0600))
+			stale := ch
+			stale.BaseURL = channels[1].BaseURL
+			require.False(t, service.ManagedResponsesChannel(&stale))
+			stale = ch
+			stale.CredentialRef = channels[1].CredentialRef
+			require.False(t, service.ManagedResponsesChannel(&stale))
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 			c.Set("token_id", 1)
 			c.Set("token_model_limit_enabled", true)
-			c.Set("token_model_limit", map[string]bool{ch.Models: true})
+			c.Set("token_model_limit", map[string]bool{ch.Models: true, channels[1].Models: true, channels[2].Models: true})
 			common.SetContextKey(c, constant.ContextKeyTokenGroup, ch.Group)
 			common.SetContextKey(c, constant.ContextKeyUsingGroup, ch.Group)
-			_, err := service.BindChannelCredentialRequest(c, &ch, 1)
-			require.NoError(t, err)
 			defer service.ReleaseChannelCredentialRequest(c)
-			req, err := http.NewRequest(http.MethodPost, origin+"/v1/responses", strings.NewReader(`{"model":"synthetic-model","input":"hi"}`))
-			require.NoError(t, err)
-			attempt, err := service.BeginUpstreamBudget(c, req, ch.Id, ch.Type)
-			require.NoError(t, err)
-			require.NotNil(t, attempt)
-			attempt.Finish()
-			var saved model.UpstreamBudget
-			require.NoError(t, db.First(&saved, "channel_id = ?", ch.Id).Error)
-			assert.EqualValues(t, 10, saved.ChargedMicros)
-			assert.Zero(t, saved.HeldMicros)
+			for _, candidate := range channels {
+				bound, err := service.BindChannelCredentialRequest(c, &candidate, 1)
+				require.NoError(t, err)
+				input := "hi"
+				if candidate.Id == channels[2].Id {
+					input = strings.Repeat("a", 1<<20)
+				}
+				body := fmt.Sprintf(`{"model":%q,"input":%q}`, candidate.Models, input)
+				req, err := http.NewRequest(http.MethodPost, candidate.GetBaseURL()+"/v1/responses", strings.NewReader(body))
+				require.NoError(t, err)
+				req.Header.Set("Authorization", "Bearer wrong-synthetic-bearer")
+				_, err = service.BeginUpstreamBudget(c, req, candidate.Id, candidate.Type)
+				require.ErrorIs(t, err, model.ErrUpstreamBudget)
+				req.Header.Set("Authorization", "Bearer "+bound.Key)
+				req.Header["authorization"] = []string{"Bearer duplicate"}
+				_, err = service.BeginUpstreamBudget(c, req, candidate.Id, candidate.Type)
+				require.ErrorIs(t, err, model.ErrUpstreamBudget)
+				delete(req.Header, "authorization")
+				require.NoError(t, os.WriteFile(path, nil, 0600))
+				_, err = service.BeginUpstreamBudget(c, req, candidate.Id, candidate.Type)
+				require.ErrorIs(t, err, model.ErrUpstreamBudget, "operator revoked while leased")
+				require.NoError(t, os.WriteFile(path, []byte(bindings), 0600))
+				if kind == "sqlite" {
+					continue // Exercise successful sends through the complete authenticated HTTP route below.
+				}
+				attempt, err := service.BeginUpstreamBudget(c, req, candidate.Id, candidate.Type)
+				require.NoError(t, err)
+				require.NotNil(t, attempt)
+				attempt.Finish()
+				var saved model.UpstreamBudget
+				require.NoError(t, db.First(&saved, "channel_id = ?", candidate.Id).Error)
+				assert.EqualValues(t, 10, saved.ChargedMicros)
+				assert.Zero(t, saved.HeldMicros)
+			}
+			service.ReleaseChannelCredentialRequest(c)
+			if kind == "sqlite" {
+				testManagedResponsesRelay(t, db, channels)
+			}
 		})
 	}
 }
 
-func testManagedResponsesRelay(t *testing.T, db *gorm.DB, ch model.Channel) {
+func testManagedResponsesRelay(t *testing.T, db *gorm.DB, channels []model.Channel) {
 	t.Helper()
+	ch := channels[0]
 	require.NoError(t, db.AutoMigrate(&model.SupplierCostStatement{}, &model.User{}, &model.Token{}, &model.Ability{}, &model.Option{}, &model.Log{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
 	user := model.User{Username: "synthetic-responses", Role: 1, Status: 1, Group: ch.Group, Quota: 1000000, AffCode: "responses"}
 	require.NoError(t, db.Create(&user).Error)
 	token := model.Token{UserId: user.Id, Key: "syntheticresponsesclient", Status: 1, ExpiredTime: -1, RemainQuota: 1000000, Group: ch.Group, ModelLimitsEnabled: true, ModelLimits: ch.Models}
 	require.NoError(t, db.Create(&token).Error)
-	require.NoError(t, db.Create(&model.Ability{ChannelId: ch.Id, Group: ch.Group, Model: ch.Models, Enabled: true}).Error)
+	for _, candidate := range channels {
+		require.NoError(t, db.Create(&model.Ability{ChannelId: candidate.Id, Group: candidate.Group, Model: candidate.Models, Enabled: true}).Error)
+	}
 	old := config.GlobalConfig.ExportAllConfigs()
-	settings := map[string]string{"billing_setting.billing_mode": `{"synthetic-model":"tiered_expr"}`, "billing_setting.billing_expr": `{"synthetic-model":"tier(\"base\", p * 2 + cr * 1 + c * 4)"}`, "group_ratio_setting.group_ratio": `{"default":1}`}
+	modes, expressions := map[string]string{}, map[string]string{}
+	for _, candidate := range channels {
+		modes[candidate.Models] = "tiered_expr"
+		expressions[candidate.Models] = `tier("base", p * 2 + cr * 1 + c * 4)`
+	}
+	modeJSON, err := common.Marshal(modes)
+	require.NoError(t, err)
+	expressionJSON, err := common.Marshal(expressions)
+	require.NoError(t, err)
+	settings := map[string]string{"billing_setting.billing_mode": string(modeJSON), "billing_setting.billing_expr": string(expressionJSON), "group_ratio_setting.group_ratio": `{"default":1}`}
 	require.NoError(t, config.GlobalConfig.LoadFromDB(settings))
 	retries, memory, batch, logs, timeout, unit := common.RetryTimes, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.StreamingTimeout, common.QuotaPerUnit
 	common.RetryTimes, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.StreamingTimeout, common.QuotaPerUnit = 2, false, false, true, 30, 500000
@@ -2226,6 +2315,7 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, ch model.Channel) {
 	client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
 		sends++
 		require.Equal(t, "https://supplier.invalid/v1/responses", req.URL.String())
+		require.True(t, req.Header.Get("Authorization") == "Bearer synthetic-budget-supplier")
 		require.Nil(t, req.GetBody)
 		var request map[string]any
 		require.NoError(t, common.DecodeJson(req.Body, &request))
@@ -2291,21 +2381,41 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, ch model.Channel) {
 		invalid, normal any
 	}{
 		{"valid_until", int64(1), budget.ValidUntil}, {"enabled", false, true}, {"reconciliation_frozen", true, false},
+		{"max_request_bytes", int64((2 << 20) + 1), budget.MaxRequestBytes},
 	} {
 		require.NoError(t, db.Model(&budget).Update(state.column, state.invalid).Error)
 		require.GreaterOrEqual(t, send(first).Code, 400, state.column)
 		require.NoError(t, db.Model(&budget).Update(state.column, state.normal).Error)
 	}
+	const localTools = `[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}},{"type":"custom","name":"patch"}]}]`
+	const inline = `{"model":"synthetic-model","store":false,"stream":true,"input":[{"type":"additional_tools","role":"developer","id":"test","tools":` + localTools + `},{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`
+	const top = `{"model":"synthetic-model","stream":true,"input":"hi","tools":` + localTools + `}`
 	for _, bad := range []string{
+		strings.Replace(inline, `"function"`, `"web_search"`, 1),
+		strings.Replace(inline, `"custom"`, `"mcp"`, 1),
+		strings.Replace(inline, `"developer"`, `"user"`, 1),
+		strings.Replace(inline, `"custom"`, `"namespace","tools":`+localTools, 1),
+		strings.Replace(top, `"custom"`, `"image_generation"`, 1),
+		strings.Replace(top, `"function"`, `"function","tools":[{"type":"file_search"}]`, 1),
 		strings.Replace(first, `"function"`, `"web_search"`, 1),
 		strings.Replace(first, `"input_text"`, `"input_image"`, 1),
 		strings.Replace(followup, `:32`, `:65`, 1),
-		strings.Replace(first, "hi", strings.Repeat("a", 4100), 1),
 		strings.Replace(first, `"stream":true`, `"stream":true,"store":true`, 1),
 		strings.Replace(first, `"stream":true`, `"stream":true,"previous_response_id":"unbounded"`, 1),
 	} {
 		require.GreaterOrEqual(t, send(bad).Code, 400)
 	}
+	// Both an oversize body and a body that only exceeds the cap after
+	// inserting store/max_output_tokens must be rejected before reservation.
+	for _, size := range []int{4097, 4096} {
+		w := send(strings.Replace(first, "hi", strings.Repeat("a", size-len(first)+2), 1))
+		require.Equal(t, http.StatusRequestEntityTooLarge, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), "request body too large")
+		require.Empty(t, w.Header().Get("X-Upstream-Reservation-ID"))
+	}
+	var reserved int64
+	require.NoError(t, db.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", ch.Id).Count(&reserved).Error)
+	require.Zero(t, reserved)
 	require.Zero(t, sends)
 	reservations := map[string]string{}
 	for i, body := range []string{first, followup} {
@@ -2347,4 +2457,43 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, ch model.Channel) {
 	require.NoError(t, db.First(&token, token.Id).Error)
 	assert.Equal(t, 1000000-160, user.Quota)
 	assert.Equal(t, 1000000-160, token.RemainQuota)
+
+	// Same ordinary key, independent credentials and budgets. A is disabled,
+	// B gets exactly one attempt, and exhaustion of B must not affect C.
+	require.NoError(t, db.Model(&ch).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	second := strings.Replace(first, ch.Models, channels[1].Models, 1)
+	require.GreaterOrEqual(t, send(second).Code, 400, "single-model key cannot select B")
+	require.Equal(t, 4, sends)
+	require.NoError(t, db.Model(&token).Update("model_limits", strings.Join([]string{ch.Models, channels[1].Models, channels[2].Models}, ",")).Error)
+	require.GreaterOrEqual(t, send(first).Code, 400, "disabled A must not fail over to B or C")
+	for i, candidate := range channels[1:] {
+		client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+			sends++
+			require.Equal(t, candidate.GetBaseURL()+"/v1/responses", req.URL.String())
+			require.True(t, req.Header.Get("Authorization") == "Bearer synthetic-"+candidate.Name)
+			data, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			require.True(t, strings.Contains(string(data), `"type":"namespace"`))
+			if i == 1 {
+				require.Greater(t, len(data), 1<<20)
+				require.True(t, strings.Contains(string(data), `"type":"additional_tools"`))
+			}
+			terminal := fmt.Sprintf(`{"type":"response.completed","response":{"status":"completed","model":%q,"usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}`, candidate.Models)
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + terminal + "\n\n"))}, nil
+		})
+		body := strings.Replace(top, ch.Models, candidate.Models, 1)
+		if i == 1 {
+			body = strings.Replace(inline, ch.Models, candidate.Models, 1)
+			body = strings.Replace(body, `"hi"`, `"`+strings.Repeat(" abcdefghijklmnopqrstuvwxyz", 40000)+`"`, 1)
+		}
+		w := send(body)
+		require.Equal(t, 200, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), "response.completed")
+		require.GreaterOrEqual(t, send(body).Code, 400)
+		require.Equal(t, 5+i, sends)
+		var saved model.UpstreamBudget
+		require.NoError(t, db.First(&saved, "channel_id = ?", candidate.Id).Error)
+		assert.EqualValues(t, 10, saved.ChargedMicros)
+		assert.Zero(t, saved.HeldMicros)
+	}
 }
