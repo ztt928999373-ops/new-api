@@ -123,7 +123,7 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 		return nil, model.ErrUpstreamBudget
 	}
 	if !channel.UpstreamBudgetEnabled {
-		if managedBailian || (c.Request.URL.Path == "/v1/responses" && (channel.CredentialRef != "" || c.GetBool(UpstreamBudgetManagedKey) || c.GetBool(UpstreamBudgetProtectedKey))) {
+		if managedBailian || managedSupplierRequiresResponses(&channel) || (c.Request.URL.Path == "/v1/responses" && (channel.CredentialRef != "" || c.GetBool(UpstreamBudgetManagedKey) || c.GetBool(UpstreamBudgetProtectedKey))) {
 			return nil, model.ErrUpstreamBudget
 		}
 		return nil, nil
@@ -135,10 +135,12 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 	if common.DebugEnabled || common.TLSInsecureSkipVerify || req.Method != http.MethodPost || req.URL.User != nil || req.URL.RawQuery != "" || req.URL.Fragment != "" || req.Body == nil {
 		return nil, model.ErrUpstreamBudget
 	}
+	requestedModel := p.Model
 	oversizeErr := model.ErrUpstreamBudget
 	if p.Provider == model.ResponsesBudgetProvider {
+		requestedModel = c.GetString("original_model")
 		oversizeErr = common.ErrRequestBodyTooLarge
-		if channelType != constant.ChannelTypeOpenAI || !admitManagedResponses(c, req, &channel, p) {
+		if channelType != constant.ChannelTypeOpenAI || !admitManagedResponses(c, req, &channel, p, requestedModel) {
 			return nil, model.ErrUpstreamBudget
 		}
 	} else {
@@ -170,7 +172,7 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 		return nil, model.ErrUpstreamBudget
 	}
 	if p.Provider == model.ResponsesBudgetProvider {
-		if !boundResponsesRequest(fields, p) {
+		if !boundResponsesRequest(fields, p, requestedModel) {
 			return nil, model.ErrUpstreamBudget
 		}
 	} else if !validBudgetChat(fields, p, managedBailian) {
@@ -191,7 +193,7 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 	if c.Request.Context().Err() != nil {
 		return nil, model.ErrUpstreamBudget
 	}
-	r, err := model.ReserveUpstreamCost(ctx, model.DB, p)
+	r, err := model.ReserveUpstreamModelCost(ctx, model.DB, p, requestedModel)
 	if err != nil {
 		return nil, model.ErrUpstreamBudget
 	}

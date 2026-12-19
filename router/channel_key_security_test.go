@@ -4,8 +4,11 @@ package router
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -76,6 +79,9 @@ func TestChannelKeySecurityDatabaseMatrix(t *testing.T) {
 				assert.NotContains(t, w.Body.String(), "synthetic-rotated-two")
 				return w
 			}
+			t.Run("managed supplier catalog", func(t *testing.T) {
+				testManagedSupplierCatalog(t, db, request)
+			})
 			input := map[string]any{"mode": "multi_to_single", "multi_key_mode": "polling", "channel": map[string]any{"name": "key-security-channel", "type": 1, "key": "synthetic-slot-one\nsynthetic-slot-two", "models": "synthetic-model", "group": "default", "status": 1}}
 			for _, role := range []int{0, 1, 10} {
 				w := request(role, "POST", "/api/channel/", input)
@@ -550,4 +556,130 @@ export function parseTaskResult(){return {};}`
 			assert.NotContains(t, w.Body.String(), "synthetic-config-header")
 		})
 	}
+}
+
+func testManagedSupplierCatalog(t *testing.T, db *gorm.DB, request func(int, string, string, any) *httptest.ResponseRecorder) {
+	t.Helper()
+	const origin = "https://catalog.invalid"
+	const preview = "/api/channel/fetch_models"
+	t.Setenv("MANAGED_RESPONSES_ORIGIN", origin)
+	service.InitHttpClient()
+	client := service.GetSSRFProtectedHTTPClient()
+	oldTransport := client.Transport
+	t.Cleanup(func() { client.Transport = oldTransport })
+	calls := 0
+	status := http.StatusOK
+	const catalog = `{"data":[{"id":"model-a"},{"id":"model-b"},{"id":"model-b"},{"id":"model-c"},{"id":"unpriced"},{"id":"unreviewed"}]}`
+	body := catalog
+	client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		require.Equal(t, http.MethodGet, req.Method)
+		require.Equal(t, origin+"/v1/models", req.URL.String())
+		require.True(t, req.Header.Get("Authorization") == "Bearer synthetic-catalog-key")
+		require.Nil(t, req.Body)
+		return &http.Response{StatusCode: status, Header: http.Header{"Location": {"https://wrong.invalid/"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	data := map[string]any{"base_url": origin, "type": constant.ChannelTypeOpenAI, "key": "synthetic-catalog-key"}
+	for _, role := range []int{0, 1, 10} {
+		w := request(role, http.MethodPost, preview, data)
+		require.Contains(t, []int{401, 403}, w.Code)
+	}
+	for k, v := range map[string]any{"channel_id": 1, "header_override": "{}", "proxy": "https://wrong.invalid", "advanced_custom": "{}"} {
+		data[k] = v
+		w := request(100, http.MethodPost, preview, data)
+		assert.NotContains(t, w.Body.String(), `"success":true`)
+		delete(data, k)
+	}
+	data["base_url"] = "https://wrong.invalid"
+	require.NotContains(t, request(100, http.MethodPost, preview, data).Body.String(), `"success":true`)
+	data["base_url"] = origin
+	require.Zero(t, calls)
+	w := request(100, http.MethodPost, preview, data)
+	require.JSONEq(t, `{"success":true,"message":"","data":["model-a","model-b","model-c","unpriced","unreviewed"]}`, w.Body.String())
+	require.Equal(t, 1, calls)
+	data["name"], data["models"], data["group"] = "synthetic-catalog", "model-a", "default"
+	data["settings"] = `{"upstream_model_update_check_enabled":true,"upstream_model_update_auto_sync_enabled":true}`
+	w = request(100, http.MethodPost, "/api/channel/", map[string]any{"mode": "single", "channel": data})
+	require.Contains(t, w.Body.String(), `"success":true`)
+	var ch model.Channel
+	require.NoError(t, db.Where("name = ?", data["name"]).First(&ch).Error)
+	require.Empty(t, ch.Key)
+	require.NotEmpty(t, ch.CredentialRef)
+	require.Equal(t, common.ChannelStatusManuallyDisabled, ch.Status)
+	require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}))
+	t.Cleanup(func() {
+		require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.Ability{}).Error)
+		require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.UpstreamBudget{}).Error)
+		require.NoError(t, db.Delete(&ch).Error)
+	})
+	path := fmt.Sprintf("%s/%d", preview, ch.Id)
+	for _, role := range []int{0, 1} {
+		require.Contains(t, []int{401, 403}, request(role, http.MethodGet, path, nil).Code)
+	}
+	require.Equal(t, 1, calls)
+	w = request(100, http.MethodGet, path, nil)
+	require.Contains(t, w.Body.String(), `"model-b"`)
+	require.NotContains(t, w.Body.String(), "synthetic-catalog-key")
+	for _, bad := range []struct {
+		code int
+		data string
+	}{
+		{302, catalog}, {500, "synthetic-catalog-key"}, {200, `{"data":[]}`}, {200, `{"data":[{"id":"a,b"}]}`},
+		{200, `{"data":[{"id":"synthetic-catalog-key"}]}`}, {200, catalog + strings.Repeat(" ", 1<<20)},
+	} {
+		status, body = bad.code, bad.data
+		before := calls
+		w = request(100, http.MethodGet, path, nil)
+		assert.NotContains(t, w.Body.String(), `"success":true`)
+		assert.NotContains(t, w.Body.String(), "synthetic-catalog-key")
+		require.Equal(t, before+1, calls)
+	}
+	status, body = http.StatusOK, catalog
+	const updates = "/api/channel/upstream_updates/"
+	selection := map[string]any{"id": ch.Id, "add_models": []string{"model-b", "model-c", "unpriced", "unreviewed"}}
+	w = request(100, http.MethodPost, updates+"detect", selection)
+	require.Contains(t, w.Body.String(), `"success":true`)
+	w = request(100, http.MethodPost, updates+"apply", selection)
+	require.Contains(t, w.Body.String(), `"models":"model-a"`)
+	p := map[string]any{"model": "model-a", "provider": model.ResponsesBudgetProvider, "expected_revision": 0, "enabled": true, "ceiling_confirmed": true, "cost_basis": "synthetic cost basis for all models", "limit_micros": 100, "attempt_ceiling_micros": 10, "max_request_bytes": 4096, "max_output_tokens": 64, "valid_until": time.Now().Unix() + 3600, "additional_model_ceilings": map[string]int{"model-b": 20, "model-c": 30, "unpriced": 40}}
+	w = request(100, http.MethodPut, fmt.Sprintf("/api/channel/%d/upstream-budget", ch.Id), p)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	prices := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices)) })
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"model-b":1,"model-c":1,"unreviewed":1}`))
+	w = request(100, http.MethodPost, updates+"apply", selection)
+	require.Contains(t, w.Body.String(), `"added_models":["model-b","model-c"]`)
+	require.Contains(t, w.Body.String(), `"remaining_models":["unpriced","unreviewed"]`)
+	require.NoError(t, db.First(&ch, ch.Id).Error)
+	assert.Equal(t, "model-a,model-b,model-c", ch.Models)
+	assert.Equal(t, "default", ch.Group)
+	var routed []string
+	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ? AND enabled = ?", ch.Id, false).Pluck("model", &routed).Error)
+	require.ElementsMatch(t, ch.GetModels(), routed)
+	before := calls
+	t.Setenv("MANAGED_RESPONSES_ORIGIN", "https://wrong.invalid")
+	for _, route := range []string{"/v1/chat/completions", "/pg/chat/completions"} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, route, nil)
+		_, err := service.BindChannelCredentialRequest(c, &ch, 1)
+		require.Error(t, err, "a revoked origin must not fall back to Chat")
+	}
+	require.NotContains(t, request(100, http.MethodGet, path, nil).Body.String(), `"success":true`)
+	t.Setenv("MANAGED_RESPONSES_ORIGIN", "")
+	bindings := filepath.Join(t.TempDir(), "bindings")
+	t.Setenv("MANAGED_RESPONSES_BINDINGS_FILE", bindings)
+	require.NoError(t, os.WriteFile(bindings, []byte(fmt.Sprintf("%d %s %s", ch.Id+1, ch.CredentialRef, origin)), 0600))
+	require.NotContains(t, request(100, http.MethodGet, path, nil).Body.String(), `"success":true`)
+	require.Equal(t, before, calls)
+	require.NoError(t, os.WriteFile(bindings, []byte(fmt.Sprintf("%d %s %s", ch.Id, ch.CredentialRef, origin)), 0600))
+	require.Contains(t, request(100, http.MethodGet, path, nil).Body.String(), `"success":true`)
+	require.Equal(t, before+1, calls)
+	before = calls
+	require.NoError(t, service.ConfiguredCredentialStore().SetStatus(t.Context(), credentials.Principal{TenantID: "default", UserID: "1", PlatformOperator: true}, ch.CredentialRef, 1, "revoked"))
+	require.NotContains(t, request(100, http.MethodGet, path, nil).Body.String(), `"success":true`)
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"unpriced":1}`))
+	require.NotContains(t, request(100, http.MethodPost, updates+"apply", selection).Body.String(), `"success":true`)
+	require.NoError(t, db.First(&ch, ch.Id).Error)
+	assert.Equal(t, "model-a,model-b,model-c", ch.Models)
+	require.Equal(t, before, calls)
 }

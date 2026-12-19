@@ -29,6 +29,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"gorm.io/gorm"
 )
 
 const (
@@ -59,6 +60,9 @@ var channelUpstreamModelUpdateSelectFields = []string{
 	"tag",
 	"channel_info",
 	"header_override",
+	"credential_ref",
+	"upstream_budget_enabled",
+	"param_override",
 }
 
 var channelUpstreamModelUpdateNotifyState = struct {
@@ -239,8 +243,28 @@ func collectPendingUpstreamModelChangesFromModels(
 	return normalizeModelNames(pendingAdd), normalizeModelNames(pendingRemove)
 }
 
-func collectPendingUpstreamModelChanges(channel *model.Channel, settings dto.ChannelOtherSettings) (pendingAddModels []string, pendingRemoveModels []string, err error) {
-	upstreamModels, err := fetchChannelUpstreamModelIDs(channel)
+// Discovery also uses projected channel rows. Do not let GetOtherSettings
+// repair malformed JSON by saving a partially loaded channel over the full row.
+func modelUpdateSettings(ch *model.Channel) dto.ChannelOtherSettings {
+	if ch.Type != constant.ChannelTypeOpenAI && ch.CredentialRef == "" {
+		return ch.GetOtherSettings()
+	}
+	var settings dto.ChannelOtherSettings
+	if ch.OtherSettings != "" && common.UnmarshalJsonStr(ch.OtherSettings, &settings) != nil {
+		return dto.ChannelOtherSettings{}
+	}
+	return settings
+}
+
+func channelCatalog(ctx context.Context, channel *model.Channel, actorID string) ([]string, error) {
+	if channel.Type == constant.ChannelTypeOpenAI || channel.CredentialRef != "" {
+		return service.FetchManagedModelIDs(ctx, channel, actorID)
+	}
+	return fetchChannelUpstreamModelIDs(channel)
+}
+
+func collectPendingUpstreamModelChanges(ctx context.Context, channel *model.Channel, settings dto.ChannelOtherSettings, actorID string) (pendingAddModels []string, pendingRemoveModels []string, err error) {
+	upstreamModels, err := channelCatalog(ctx, channel, actorID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -501,7 +525,8 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string)
 	return parseOpenAIModelIDs(body)
 }
 
-func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool) error {
+func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool, originalModels string) error {
+	previousSettings := channel.OtherSettings
 	channel.SetOtherSettings(settings)
 	updates := map[string]any{
 		"settings": channel.OtherSettings,
@@ -509,10 +534,74 @@ func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.Cha
 	if updateModels {
 		updates["models"] = channel.Models
 	}
-	return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	if channel.CredentialRef == "" && channel.Type != constant.ChannelTypeOpenAI {
+		return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	}
+	// Never replace a concurrent operator edit with an earlier discovery snapshot.
+	// Lock only for persistence, not during the remote catalog request.
+	return model.DB.Transaction(func(tx *gorm.DB) error {
+		current, err := model.LockChannelForCredentialMigration(tx, channel.Id)
+		if err != nil || !service.ManagedResponsesChannel(&current) || current.CredentialRef != channel.CredentialRef ||
+			current.Status != channel.Status || current.Group != channel.Group || current.GetBaseURL() != channel.GetBaseURL() ||
+			current.OtherSettings != previousSettings || current.Models != originalModels {
+			return model.ErrUpstreamBudget
+		}
+		if updateModels {
+			// A manual apply can be much later than discovery. Never republish
+			// a pending model after the credential was disabled or revoked.
+			store := service.ConfiguredCredentialStore()
+			if store == nil {
+				return model.ErrUpstreamBudget
+			}
+			local := *store
+			local.DB = tx
+			if _, err := local.CurrentVersion(tx.Statement.Context, current.CredentialRef); err != nil {
+				return err
+			}
+			added := subtractModelNames(channel.GetModels(), current.GetModels())
+			if len(added) != len(publishableModelAdditions(tx, &current, added)) {
+				return model.ErrUpstreamBudget
+			}
+			current.Models = channel.Models
+		}
+		current.OtherSettings = channel.OtherSettings
+		if !service.ManagedResponsesChannel(&current) {
+			return model.ErrUpstreamBudget
+		}
+		if err := tx.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error; err != nil {
+			return err
+		}
+		if updateModels {
+			return current.UpdateAbilities(tx)
+		}
+		return nil
+	})
+}
+
+// Only explicitly costed and priced additions may be published. Other IDs
+// remain visible in the existing pending review list; removals are never automatic.
+func publishableModelAdditions(tx *gorm.DB, ch *model.Channel, candidates []string) []string {
+	if ch.CredentialRef == "" && ch.Type != constant.ChannelTypeOpenAI {
+		return candidates
+	}
+	if len(candidates) == 0 || !ch.UpstreamBudgetEnabled || !service.ManagedResponsesChannel(ch) {
+		return nil
+	}
+	budget, err := model.BudgetForModelPublication(tx, ch.Id)
+	if err != nil {
+		return nil
+	}
+	var approved []string
+	for _, name := range candidates {
+		if budget.CanFundResponse(name) && service.ResponsesModelPriced(name) {
+			approved = append(approved, name)
+		}
+	}
+	return approved
 }
 
 func checkAndPersistChannelUpstreamModelUpdates(
+	ctx context.Context, actorID string,
 	channel *model.Channel,
 	settings *dto.ChannelOtherSettings,
 	force bool,
@@ -527,33 +616,38 @@ func checkAndPersistChannelUpstreamModelUpdates(
 		}
 	}
 
-	pendingAddModels, pendingRemoveModels, fetchErr := collectPendingUpstreamModelChanges(channel, *settings)
+	originalModels := channel.Models
+	pendingAddModels, pendingRemoveModels, fetchErr := collectPendingUpstreamModelChanges(ctx, channel, *settings, actorID)
 	settings.UpstreamModelUpdateLastCheckTime = now
 	if fetchErr != nil {
-		if err = updateChannelUpstreamModelSettings(channel, *settings, false); err != nil {
+		if channel.CredentialRef != "" || channel.Type == constant.ChannelTypeOpenAI {
+			return false, 0, fetchErr
+		}
+		if err = updateChannelUpstreamModelSettings(channel, *settings, false, originalModels); err != nil {
 			return false, 0, err
 		}
 		return false, 0, fetchErr
 	}
 
-	if allowAutoApply && settings.UpstreamModelUpdateAutoSyncEnabled && len(pendingAddModels) > 0 {
+	if allowAutoApply && settings.UpstreamModelUpdateCheckEnabled && settings.UpstreamModelUpdateAutoSyncEnabled && len(pendingAddModels) > 0 {
 		originModels := normalizeModelNames(channel.GetModels())
-		mergedModels := mergeModelNames(originModels, pendingAddModels)
+		approved := publishableModelAdditions(nil, channel, pendingAddModels)
+		mergedModels := mergeModelNames(originModels, approved)
 		if len(mergedModels) > len(originModels) {
 			channel.Models = strings.Join(mergedModels, ",")
 			autoAdded = len(mergedModels) - len(originModels)
 			modelsChanged = true
 		}
-		settings.UpstreamModelUpdateLastDetectedModels = []string{}
+		settings.UpstreamModelUpdateLastDetectedModels = subtractModelNames(pendingAddModels, approved)
 	} else {
 		settings.UpstreamModelUpdateLastDetectedModels = pendingAddModels
 	}
 	settings.UpstreamModelUpdateLastRemovedModels = pendingRemoveModels
 
-	if err = updateChannelUpstreamModelSettings(channel, *settings, modelsChanged); err != nil {
-		return false, autoAdded, err
+	if err = updateChannelUpstreamModelSettings(channel, *settings, modelsChanged, originalModels); err != nil {
+		return false, 0, err
 	}
-	if modelsChanged {
+	if modelsChanged && channel.CredentialRef == "" {
 		if err = channel.UpdateAbilities(nil); err != nil {
 			return true, autoAdded, err
 		}
@@ -764,13 +858,13 @@ scanLoop:
 				report(processed, int(totalChannels))
 			}
 
-			settings := channel.GetOtherSettings()
+			settings := modelUpdateSettings(channel)
 			if !settings.UpstreamModelUpdateCheckEnabled {
 				continue
 			}
 
 			checkedChannels++
-			modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, force, allowAutoApply)
+			modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(ctx, "model-update", channel, &settings, force, allowAutoApply)
 			if err != nil {
 				failedChannels++
 				failedChannelIDs = append(failedChannelIDs, channel.Id)
@@ -892,7 +986,7 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	beforeSettings := channel.GetOtherSettings()
+	beforeSettings := modelUpdateSettings(channel)
 	ignoredModels := intersectModelNames(req.IgnoreModels, beforeSettings.UpstreamModelUpdateLastDetectedModels)
 
 	addedModels, removedModels, remainingModels, remainingRemoveModels, modelsChanged, err := applyChannelUpstreamModelUpdates(
@@ -949,8 +1043,8 @@ func DetectChannelUpstreamModelUpdates(c *gin.Context) {
 		return
 	}
 
-	settings := channel.GetOtherSettings()
-	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, true, false)
+	settings := modelUpdateSettings(channel)
+	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(c.Request.Context(), platformCredentialActor(c).UserID, channel, &settings, true, false)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -986,10 +1080,11 @@ func applyChannelUpstreamModelUpdates(
 	modelsChanged bool,
 	err error,
 ) {
-	settings := channel.GetOtherSettings()
+	settings := modelUpdateSettings(channel)
 	pendingAddModels := normalizeModelNames(settings.UpstreamModelUpdateLastDetectedModels)
 	pendingRemoveModels := normalizeModelNames(settings.UpstreamModelUpdateLastRemovedModels)
-	addModels := intersectModelNames(addModelsInput, pendingAddModels)
+	originalModels := channel.Models
+	addModels := publishableModelAdditions(nil, channel, intersectModelNames(addModelsInput, pendingAddModels))
 	ignoreModels := intersectModelNames(ignoreModelsInput, pendingAddModels)
 	removeModels := intersectModelNames(removeModelsInput, pendingRemoveModels)
 	removeModels = subtractModelNames(removeModels, addModels)
@@ -1011,11 +1106,11 @@ func applyChannelUpstreamModelUpdates(
 	settings.UpstreamModelUpdateLastRemovedModels = remainingRemoveModels
 	settings.UpstreamModelUpdateLastCheckTime = common.GetTimestamp()
 
-	if err := updateChannelUpstreamModelSettings(channel, settings, modelsChanged); err != nil {
+	if err := updateChannelUpstreamModelSettings(channel, settings, modelsChanged, originalModels); err != nil {
 		return nil, nil, nil, nil, false, err
 	}
 
-	if modelsChanged {
+	if modelsChanged && channel.CredentialRef == "" {
 		if err := channel.UpdateAbilities(nil); err != nil {
 			return addModels, removeModels, remainingModels, remainingRemoveModels, true, err
 		}
@@ -1064,7 +1159,7 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 				continue
 			}
 
-			settings := channel.GetOtherSettings()
+			settings := modelUpdateSettings(channel)
 			if !settings.UpstreamModelUpdateCheckEnabled {
 				continue
 			}

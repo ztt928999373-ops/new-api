@@ -23,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"gorm.io/gorm"
 )
 
@@ -349,7 +350,7 @@ func FetchUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	ids, err := fetchChannelUpstreamModelIDs(channel)
+	ids, err := channelCatalog(c.Request.Context(), channel, platformCredentialActor(c).UserID)
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
 		return
@@ -1551,7 +1552,7 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 func FetchModels(c *gin.Context) {
 	var req fetchModelsRequest
 
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindBodyWith(&req, binding.JSON); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "Invalid request",
@@ -1560,7 +1561,13 @@ func FetchModels(c *gin.Context) {
 	}
 
 	var channel *model.Channel
-	if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
+	if req.Type == constant.ChannelTypeOpenAI {
+		if req.ChannelID != 0 || (req.AdvancedCustom != nil && *req.AdvancedCustom != "") || (req.Proxy != nil && *req.Proxy != "") || (req.HeaderOverride != nil && *req.HeaderOverride != "") {
+			credentialFailure(c)
+			return
+		}
+		channel = &model.Channel{Type: req.Type, BaseURL: req.BaseURL, Key: req.Key}
+	} else if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
 		var err error
 		channel, err = buildAdvancedCustomModelPreviewChannel(req)
 		if err != nil {
@@ -1587,7 +1594,7 @@ func FetchModels(c *gin.Context) {
 		}
 	}
 
-	models, err := fetchChannelUpstreamModelIDs(channel)
+	models, err := channelCatalog(c.Request.Context(), channel, platformCredentialActor(c).UserID)
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
 		return

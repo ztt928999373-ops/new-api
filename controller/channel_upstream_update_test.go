@@ -3,19 +3,28 @@ package controller
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/credentialcrypto"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/credentials"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func newAdvancedCustomModelListChannel(baseURL string, key string, upstreamPath string, auth *dto.AdvancedCustomRouteAuth) *model.Channel {
@@ -346,7 +355,7 @@ func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {
 	channel.SetOtherSettings(settings)
 	require.NoError(t, db.Create(channel).Error)
 
-	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, true, true)
+	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(t.Context(), "synthetic", channel, &settings, true, true)
 	require.ErrorContains(t, err, "no valid model IDs")
 	require.False(t, modelsChanged)
 	require.Zero(t, autoAdded)
@@ -610,4 +619,91 @@ func TestDetectAllChannelUpstreamModelUpdatesRejectsExistingActiveTask(t *testin
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "A model update task is already running or queued")
+}
+
+func TestManagedCatalogScheduledSync(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	db := model.DB
+	require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}))
+	dir := filepath.Join(t.TempDir(), "keys")
+	require.NoError(t, credentialcrypto.InitializeLocalDirectory(dir))
+	path := filepath.Join(dir, "ring")
+	require.NoError(t, credentialcrypto.InitializeLocalFile(path))
+	provider, err := credentialcrypto.NewLocalFileKeyProvider(path)
+	require.NoError(t, err)
+	store := &credentials.Store{DB: db, Environment: "test", ProviderID: "local-test", Provider: provider}
+	require.NoError(t, store.MigrateSchema())
+	old := service.SetChannelCredentialResolver(&credentials.Resolver{Environment: "test", Repository: store, Providers: map[string]credentialcrypto.KeyProvider{"local-test": provider}, Audit: store})
+	t.Cleanup(func() { service.SetChannelCredentialResolver(old) })
+	const origin = "https://catalog.invalid"
+	t.Setenv("MANAGED_RESPONSES_ORIGIN", origin)
+	actor := credentials.Principal{TenantID: "default", UserID: "1", PlatformOperator: true}
+	ch := model.Channel{Name: "scheduled", Type: constant.ChannelTypeOpenAI, BaseURL: common.GetPointer(origin), Group: "default", Models: "previous", Key: "synthetic-test", OtherSettings: `{"upstream_model_update_check_enabled":true}`}
+	require.NoError(t, store.CreateOpenAIChannels(t.Context(), actor, []model.Channel{ch}))
+	ch = model.Channel{}
+	require.NoError(t, db.First(&ch).Error)
+	policy := model.UpstreamBudget{ChannelID: ch.Id, Provider: model.ResponsesBudgetProvider, Enabled: true, LimitMicros: 100, AttemptCeilingMicros: 20, Model: "previous", AdditionalModelCeilings: model.AdditionalModelCeilings{"approved": 30, "unpriced": 40}, MaxRequestBytes: 4096, MaxOutputTokens: 64, ValidUntil: time.Now().Unix() + 3600, CeilingConfirmed: true, CostBasisHash: strings.Repeat("a", 64)}
+	require.NoError(t, model.ConfigureUpstreamBudget(t.Context(), db, policy, 0))
+	require.NoError(t, db.Model(&ch).Update("status", common.ChannelStatusEnabled).Error)
+	prices := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices)) })
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"previous":1,"approved":1,"uncapped":1}`))
+	service.InitHttpClient()
+	client := service.GetSSRFProtectedHTTPClient()
+	transport := client.Transport
+	t.Cleanup(func() { client.Transport = transport })
+	body := `{"data":[{"id":"approved"},{"id":"uncapped"},{"id":"unpriced"}]}`
+	client.Transport = credentialAPITestTransport(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodGet, r.Method)
+		require.Equal(t, origin+"/v1/models", r.URL.String())
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})
+	check := func() (int, error) {
+		rows, err := findEnabledChannelsAfterID(0, 10)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		settings := modelUpdateSettings(rows[0])
+		_, added, err := checkAndPersistChannelUpstreamModelUpdates(t.Context(), "model-update", rows[0], &settings, true, true)
+		return added, err
+	}
+	added, err := check()
+	require.NoError(t, err)
+	require.Zero(t, added)
+	require.NoError(t, db.First(&ch, ch.Id).Error)
+	require.Equal(t, "previous", ch.Models)
+	settings := ch.GetOtherSettings()
+	require.ElementsMatch(t, []string{"approved", "uncapped", "unpriced"}, settings.UpstreamModelUpdateLastDetectedModels)
+	stale := ch
+	settings.UpstreamModelUpdateAutoSyncEnabled = true
+	ch.SetOtherSettings(settings)
+	require.NoError(t, db.Model(&ch).Update("settings", ch.OtherSettings).Error)
+	require.Error(t, updateChannelUpstreamModelSettings(&stale, stale.GetOtherSettings(), false, stale.Models))
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:fail-catalog-ability", func(tx *gorm.DB) {
+		if tx.Statement.Table == "abilities" {
+			tx.AddError(errors.New("synthetic write failure"))
+		}
+	}))
+	_, err = check()
+	require.Error(t, err)
+	require.NoError(t, db.Callback().Create().Remove("test:fail-catalog-ability"))
+	require.NoError(t, db.First(&ch, ch.Id).Error)
+	require.Equal(t, "previous", ch.Models)
+	added, err = check()
+	require.NoError(t, err)
+	require.Equal(t, 1, added)
+	require.NoError(t, db.First(&ch, ch.Id).Error)
+	require.Equal(t, "previous,approved", ch.Models)
+	settings = ch.GetOtherSettings()
+	assert.ElementsMatch(t, []string{"uncapped", "unpriced"}, settings.UpstreamModelUpdateLastDetectedModels)
+	assert.Equal(t, []string{"previous"}, settings.UpstreamModelUpdateLastRemovedModels)
+	var routed []string
+	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ? AND enabled = ?", ch.Id, true).Pluck("model", &routed).Error)
+	assert.ElementsMatch(t, ch.GetModels(), routed)
+	body = `{"data":[]}`
+	_, err = check()
+	require.Error(t, err)
+	var unchanged model.Channel
+	require.NoError(t, db.First(&unchanged, ch.Id).Error)
+	assert.Equal(t, ch.Models, unchanged.Models)
+	assert.Equal(t, ch.OtherSettings, unchanged.OtherSettings)
 }

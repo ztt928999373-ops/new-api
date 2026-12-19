@@ -5,19 +5,41 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 )
 
+// ResponsesModelPriced excludes implicit self-use fallbacks. Price lookup
+// remains independent from the supplier's model catalog and procurement cap.
+func ResponsesModelPriced(name string) bool {
+	if billing_setting.GetBillingMode(name) == billing_setting.BillingModeTieredExpr {
+		expr, ok := billing_setting.GetBillingExpr(name)
+		if !ok || strings.TrimSpace(expr) == "" {
+			return false
+		}
+		_, err := billingexpr.CompileFromCache(expr)
+		return err == nil
+	}
+	if price, ok := ratio_setting.GetModelPrice(name, false); ok {
+		return price > 0
+	}
+	ratio, _, _ := ratio_setting.GetModelRatio(name)
+	return ratio_setting.HasConfiguredModelRatio(name) && ratio > 0
+}
+
 // The final attempt must still match the request lease and the enrolled channel,
 // even when the distributor read stale channel metadata from memory.
-func admitManagedResponses(c *gin.Context, req *http.Request, ch *model.Channel, p model.UpstreamBudget) bool {
-	if !ManagedResponsesChannel(ch) || p.Model != ch.Models || c.Request.Method != http.MethodPost || c.Request.URL.Path != "/v1/responses" {
+func admitManagedResponses(c *gin.Context, req *http.Request, ch *model.Channel, p model.UpstreamBudget, name string) bool {
+	if !ManagedResponsesChannel(ch) || c.Request.Method != http.MethodPost || c.Request.URL.Path != "/v1/responses" {
 		return false
 	}
 	if req.URL.String() != ch.GetBaseURL()+"/v1/responses" || (req.Host != "" && req.Host != req.URL.Host) {
@@ -28,7 +50,7 @@ func admitManagedResponses(c *gin.Context, req *http.Request, ch *model.Channel,
 	if !ok || binding.lease == nil || binding.reference != ch.CredentialRef || binding.lease.Context().Err() != nil {
 		return false
 	}
-	if binding.channelID != ch.Id || binding.origin != ch.GetBaseURL() {
+	if binding.channelID != ch.Id || binding.origin != ch.GetBaseURL() || binding.modelName != name {
 		return false
 	}
 	// Never forward a different supplier's bearer, even via a second header.
@@ -41,16 +63,19 @@ func admitManagedResponses(c *gin.Context, req *http.Request, ch *model.Channel,
 	if len(auth) != 1 || sha256.Sum256([]byte(auth[0])) != binding.authorization {
 		return false
 	}
+	if !p.CanFundResponse(name) || !slices.Contains(ch.GetModels(), name) || !ResponsesModelPriced(name) {
+		return false
+	}
 	limits, _ := c.Get("token_model_limit")
 	models, _ := limits.(map[string]bool)
-	return c.GetInt("token_id") > 0 && !c.GetBool("token_unlimited_quota") && c.GetBool("token_model_limit_enabled") && models[p.Model] &&
+	return c.GetInt("token_id") > 0 && !c.GetBool("token_unlimited_quota") && c.GetBool("token_model_limit_enabled") && models[name] &&
 		common.GetContextKeyString(c, constant.ContextKeyUsingGroup) == ch.Group && common.GetContextKeyString(c, constant.ContextKeyTokenGroup) == ch.Group &&
 		!common.GetContextKeyBool(c, constant.ContextKeyTokenCrossGroupRetry)
 }
 
 // Stateless text turns only. The operator's confirmed ceiling must cover the
 // full uncached context and output cap; a byte bound is not a token estimate.
-func boundResponsesRequest(fields map[string]json.RawMessage, p model.UpstreamBudget) bool {
+func boundResponsesRequest(fields map[string]json.RawMessage, p model.UpstreamBudget, requestedModel string) bool {
 	for key := range fields {
 		switch key {
 		case "model", "input", "instructions", "stream", "store", "max_output_tokens", "reasoning", "include", "text",
@@ -60,7 +85,7 @@ func boundResponsesRequest(fields map[string]json.RawMessage, p model.UpstreamBu
 		}
 	}
 	var name string
-	if common.Unmarshal(fields["model"], &name) != nil || name != p.Model || (fields["store"] != nil && string(fields["store"]) != "false") {
+	if common.Unmarshal(fields["model"], &name) != nil || name != requestedModel || (fields["store"] != nil && string(fields["store"]) != "false") {
 		return false
 	}
 	fields["store"] = json.RawMessage("false")

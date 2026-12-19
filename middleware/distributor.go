@@ -563,6 +563,7 @@ func getTaskOriginModelName(c *gin.Context) string {
 }
 
 func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, modelName string) *types.NewAPIError {
+	c.Set("original_model", modelName) // Bind the exact model on every attempt, including retries.
 	c.Set(service.UpstreamBudgetManagedKey, channel != nil && channel.CredentialRef != "")
 	c.Set(service.UpstreamBudgetProtectedKey, channel != nil && channel.UpstreamBudgetEnabled)
 	// A retry may switch from a managed channel to a legacy channel. Release
@@ -578,7 +579,6 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 		}
 		channel = resolved
 	}
-	c.Set("original_model", modelName) // for retry
 	expectedPlugin := c.GetString("expected_task_plugin_key")
 	if channel == nil {
 		logTaskPluginChannelDecision(c, nil, modelName, "channel_rejected", "nil_channel")
