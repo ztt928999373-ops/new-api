@@ -1219,6 +1219,7 @@ type Input struct {
 	Type    string          `json:"type,omitempty"`
 	Role    string          `json:"role,omitempty"`
 	Content json.RawMessage `json:"content,omitempty"`
+	Tools   json.RawMessage `json:"tools,omitempty"`
 	// Tool-call items replayed in agent loops.
 	Name      string          `json:"name,omitempty"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
@@ -1266,6 +1267,10 @@ func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 		for _, input := range inputs {
 			content := input.Content
 			switch input.Type {
+			case "additional_tools":
+				// Like top-level tools, inline definitions occupy prompt context.
+				mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: string(input.Tools)})
+				continue
 			case "function_call":
 				content = input.Arguments
 			case "custom_tool_call":

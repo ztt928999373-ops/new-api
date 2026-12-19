@@ -502,6 +502,9 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	req = req.WithContext(c.Request.Context())
 	budgetAttempt, budgetErr := service.BeginUpstreamBudget(c, req, info.ChannelId, info.ChannelType)
 	if budgetErr != nil {
+		if errors.Is(budgetErr, common2.ErrRequestBodyTooLarge) {
+			return nil, types.NewErrorWithStatusCode(common2.ErrRequestBodyTooLarge, types.ErrorCodeInvalidRequest, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
+		}
 		if errors.Is(budgetErr, service.ErrUpstreamChannelUnavailable) {
 			return nil, types.NewErrorWithStatusCode(service.ErrUpstreamChannelUnavailable, types.ErrorCodeChannelNoAvailableKey, http.StatusServiceUnavailable)
 		}

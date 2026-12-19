@@ -129,13 +129,15 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 		return nil, nil
 	}
 	var p model.UpstreamBudget
-	if model.DB.WithContext(ctx).First(&p, "channel_id = ?", channelID).Error != nil || !p.Enabled || !p.CeilingConfirmed || len(p.CostBasisHash) != 64 || p.ValidUntil <= time.Now().Unix() || p.MaxRequestBytes < 1 || p.MaxRequestBytes > 1<<20 || p.MaxOutputTokens < 1 || p.MaxOutputTokens > 32768 {
+	if model.DB.WithContext(ctx).First(&p, "channel_id = ?", channelID).Error != nil || !p.Enabled || !p.CeilingConfirmed || len(p.CostBasisHash) != 64 || p.ValidUntil <= time.Now().Unix() || !p.ValidRequestLimit() || p.MaxOutputTokens < 1 || p.MaxOutputTokens > 32768 {
 		return nil, model.ErrUpstreamBudget
 	}
 	if common.DebugEnabled || common.TLSInsecureSkipVerify || req.Method != http.MethodPost || req.URL.User != nil || req.URL.RawQuery != "" || req.URL.Fragment != "" || req.Body == nil {
 		return nil, model.ErrUpstreamBudget
 	}
+	oversizeErr := model.ErrUpstreamBudget
 	if p.Provider == model.ResponsesBudgetProvider {
+		oversizeErr = common.ErrRequestBodyTooLarge
 		if channelType != constant.ChannelTypeOpenAI || !admitManagedResponses(c, req, &channel, p) {
 			return nil, model.ErrUpstreamBudget
 		}
@@ -157,8 +159,11 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 	}
 	data, err := io.ReadAll(io.LimitReader(req.Body, p.MaxRequestBytes+1))
 	_ = req.Body.Close()
-	if err != nil || int64(len(data)) > p.MaxRequestBytes {
+	if err != nil {
 		return nil, model.ErrUpstreamBudget
+	}
+	if int64(len(data)) > p.MaxRequestBytes {
+		return nil, oversizeErr
 	}
 	var fields map[string]json.RawMessage
 	if common.Unmarshal(data, &fields) != nil {
@@ -174,8 +179,11 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 	// Canonicalize duplicates before sending; upstream parser precedence cannot
 	// reinterpret a different output limit. Disable replayable-body retries.
 	data, err = common.Marshal(fields)
-	if err != nil || int64(len(data)) > p.MaxRequestBytes {
+	if err != nil {
 		return nil, model.ErrUpstreamBudget
+	}
+	if int64(len(data)) > p.MaxRequestBytes {
+		return nil, oversizeErr
 	}
 	req.Body = io.NopCloser(bytes.NewReader(data))
 	req.GetBody = nil

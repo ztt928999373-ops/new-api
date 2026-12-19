@@ -42,6 +42,16 @@ type UpstreamBudget struct {
 	ReconciliationFrozen bool   `json:"reconciliation_frozen"`
 }
 
+// ValidRequestLimit checks both configured and persisted policies. Never
+// raise a channel's confirmed byte allowance implicitly.
+func (p UpstreamBudget) ValidRequestLimit() bool {
+	ceiling := int64(1 << 20)
+	if p.Provider == ResponsesBudgetProvider {
+		ceiling = 2 << 20
+	}
+	return p.MaxRequestBytes >= 1 && p.MaxRequestBytes <= ceiling
+}
+
 type UpstreamCostReservation struct {
 	ID             string `gorm:"primaryKey;size:64" json:"id"`
 	ChannelID      int    `gorm:"index" json:"channel_id"`
@@ -59,7 +69,7 @@ func ConfigureUpstreamBudget(ctx context.Context, db *gorm.DB, policy UpstreamBu
 	if policy.Enabled && (!policy.CeilingConfirmed || len(policy.CostBasisHash) != 64) {
 		return ErrUpstreamBudget
 	}
-	if policy.ChannelID <= 0 || expected < 0 || expected >= MaxUpstreamBudgetMicros || policy.LimitMicros < 0 || policy.LimitMicros > MaxUpstreamBudgetMicros || policy.AttemptCeilingMicros <= 0 || policy.AttemptCeilingMicros > policy.LimitMicros || policy.Model == "" || len(policy.Model) > 128 || policy.MaxRequestBytes < 1 || policy.MaxRequestBytes > 1<<20 || policy.MaxOutputTokens < 1 || policy.MaxOutputTokens > 32768 || policy.ValidUntil <= now || policy.ValidUntil > now+30*86400 {
+	if policy.ChannelID <= 0 || expected < 0 || expected >= MaxUpstreamBudgetMicros || policy.LimitMicros < 0 || policy.LimitMicros > MaxUpstreamBudgetMicros || policy.AttemptCeilingMicros <= 0 || policy.AttemptCeilingMicros > policy.LimitMicros || policy.Model == "" || len(policy.Model) > 128 || !policy.ValidRequestLimit() || policy.MaxOutputTokens < 1 || policy.MaxOutputTokens > 32768 || policy.ValidUntil <= now || policy.ValidUntil > now+30*86400 {
 		return ErrUpstreamBudget
 	}
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

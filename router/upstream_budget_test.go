@@ -2159,6 +2159,11 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 				require.NoError(t, db.Delete(&ch).Error)
 			})
 			p := model.UpstreamBudget{ChannelID: ch.Id, Provider: model.ResponsesBudgetProvider, Enabled: true, LimitMicros: 40, AttemptCeilingMicros: 10, Model: ch.Models, MaxRequestBytes: 4096, MaxOutputTokens: 64, ValidUntil: time.Now().Unix() + 3600, CeilingConfirmed: true, CostBasisHash: strings.Repeat("a", 64)}
+			oversize := p
+			oversize.MaxRequestBytes = (2 << 20) + 1
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(t.Context(), db, oversize, 0), model.ErrUpstreamBudget)
+			oversize.Provider, oversize.MaxRequestBytes = "openai", (1<<20)+1
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(t.Context(), db, oversize, 0), model.ErrUpstreamBudget)
 			require.NoError(t, model.ConfigureUpstreamBudget(t.Context(), db, p, 0))
 			legacy := p
 			legacy.Provider = "openai"
@@ -2185,6 +2190,9 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 				})
 				policy := p
 				policy.ChannelID, policy.Model, policy.LimitMicros = next.Id, next.Models, 10
+				if name == "third" {
+					policy.MaxRequestBytes = 2 << 20
+				}
 				require.NoError(t, model.ConfigureUpstreamBudget(t.Context(), db, policy, 0))
 				require.NoError(t, db.Model(&next).Update("status", common.ChannelStatusEnabled).Error)
 				require.NoError(t, db.First(&next, next.Id).Error)
@@ -2227,7 +2235,12 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 			for _, candidate := range channels {
 				bound, err := service.BindChannelCredentialRequest(c, &candidate, 1)
 				require.NoError(t, err)
-				req, err := http.NewRequest(http.MethodPost, candidate.GetBaseURL()+"/v1/responses", strings.NewReader(fmt.Sprintf(`{"model":%q,"input":"hi"}`, candidate.Models)))
+				input := "hi"
+				if candidate.Id == channels[2].Id {
+					input = strings.Repeat("a", 1<<20)
+				}
+				body := fmt.Sprintf(`{"model":%q,"input":%q}`, candidate.Models, input)
+				req, err := http.NewRequest(http.MethodPost, candidate.GetBaseURL()+"/v1/responses", strings.NewReader(body))
 				require.NoError(t, err)
 				req.Header.Set("Authorization", "Bearer wrong-synthetic-bearer")
 				_, err = service.BeginUpstreamBudget(c, req, candidate.Id, candidate.Type)
@@ -2368,21 +2381,41 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, channels []model.Chann
 		invalid, normal any
 	}{
 		{"valid_until", int64(1), budget.ValidUntil}, {"enabled", false, true}, {"reconciliation_frozen", true, false},
+		{"max_request_bytes", int64((2 << 20) + 1), budget.MaxRequestBytes},
 	} {
 		require.NoError(t, db.Model(&budget).Update(state.column, state.invalid).Error)
 		require.GreaterOrEqual(t, send(first).Code, 400, state.column)
 		require.NoError(t, db.Model(&budget).Update(state.column, state.normal).Error)
 	}
+	const localTools = `[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}},{"type":"custom","name":"patch"}]}]`
+	const inline = `{"model":"synthetic-model","store":false,"stream":true,"input":[{"type":"additional_tools","role":"developer","id":"test","tools":` + localTools + `},{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`
+	const top = `{"model":"synthetic-model","stream":true,"input":"hi","tools":` + localTools + `}`
 	for _, bad := range []string{
+		strings.Replace(inline, `"function"`, `"web_search"`, 1),
+		strings.Replace(inline, `"custom"`, `"mcp"`, 1),
+		strings.Replace(inline, `"developer"`, `"user"`, 1),
+		strings.Replace(inline, `"custom"`, `"namespace","tools":`+localTools, 1),
+		strings.Replace(top, `"custom"`, `"image_generation"`, 1),
+		strings.Replace(top, `"function"`, `"function","tools":[{"type":"file_search"}]`, 1),
 		strings.Replace(first, `"function"`, `"web_search"`, 1),
 		strings.Replace(first, `"input_text"`, `"input_image"`, 1),
 		strings.Replace(followup, `:32`, `:65`, 1),
-		strings.Replace(first, "hi", strings.Repeat("a", 4100), 1),
 		strings.Replace(first, `"stream":true`, `"stream":true,"store":true`, 1),
 		strings.Replace(first, `"stream":true`, `"stream":true,"previous_response_id":"unbounded"`, 1),
 	} {
 		require.GreaterOrEqual(t, send(bad).Code, 400)
 	}
+	// Both an oversize body and a body that only exceeds the cap after
+	// inserting store/max_output_tokens must be rejected before reservation.
+	for _, size := range []int{4097, 4096} {
+		w := send(strings.Replace(first, "hi", strings.Repeat("a", size-len(first)+2), 1))
+		require.Equal(t, http.StatusRequestEntityTooLarge, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), "request body too large")
+		require.Empty(t, w.Header().Get("X-Upstream-Reservation-ID"))
+	}
+	var reserved int64
+	require.NoError(t, db.Model(&model.UpstreamCostReservation{}).Where("channel_id = ?", ch.Id).Count(&reserved).Error)
+	require.Zero(t, reserved)
 	require.Zero(t, sends)
 	reservations := map[string]string{}
 	for i, body := range []string{first, followup} {
@@ -2438,10 +2471,21 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, channels []model.Chann
 			sends++
 			require.Equal(t, candidate.GetBaseURL()+"/v1/responses", req.URL.String())
 			require.True(t, req.Header.Get("Authorization") == "Bearer synthetic-"+candidate.Name)
+			data, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			require.True(t, strings.Contains(string(data), `"type":"namespace"`))
+			if i == 1 {
+				require.Greater(t, len(data), 1<<20)
+				require.True(t, strings.Contains(string(data), `"type":"additional_tools"`))
+			}
 			terminal := fmt.Sprintf(`{"type":"response.completed","response":{"status":"completed","model":%q,"usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}`, candidate.Models)
 			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + terminal + "\n\n"))}, nil
 		})
-		body := strings.Replace(first, ch.Models, candidate.Models, 1)
+		body := strings.Replace(top, ch.Models, candidate.Models, 1)
+		if i == 1 {
+			body = strings.Replace(inline, ch.Models, candidate.Models, 1)
+			body = strings.Replace(body, `"hi"`, `"`+strings.Repeat(" abcdefghijklmnopqrstuvwxyz", 40000)+`"`, 1)
+		}
 		w := send(body)
 		require.Equal(t, 200, w.Code, w.Body.String())
 		require.Contains(t, w.Body.String(), "response.completed")
