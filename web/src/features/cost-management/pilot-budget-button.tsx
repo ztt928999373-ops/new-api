@@ -29,7 +29,7 @@ import { Label } from '@/components/ui/label'
 
 import {
   createPilotBudget,
-  formatUSDmicros,
+  formatSupplierMicros,
   isDisabledBailian,
   pilotBudget,
 } from './api'
@@ -95,7 +95,10 @@ export function PilotBudgetButton(props: {
                 'Bailian · {{model}} · One attempt in 30 minutes. Total and per-attempt limit: {{amount}}.',
                 {
                   model: pilotBudget.model,
-                  amount: formatUSDmicros(pilotBudget.attempt_ceiling_micros),
+                  amount: formatSupplierMicros(
+                    pilotBudget.attempt_ceiling_micros,
+                    'USD'
+                  ),
                 }
               )}
             </p>

@@ -21,6 +21,7 @@ type SupplierCostStatement struct {
 	ID                   string  `gorm:"primaryKey;size:64" json:"id"`
 	ChannelID            int     `gorm:"index" json:"channel_id"`
 	ReservationID        string  `gorm:"size:64;index" json:"reservation_id"`
+	Currency             string  `gorm:"size:3" json:"currency,omitempty"`
 	SettledReservationID *string `gorm:"size:64;uniqueIndex" json:"-"`
 	AccountHash          string  `gorm:"size:64" json:"account_hash"`
 	InputHash            string  `gorm:"size:64" json:"input_hash"`
@@ -52,24 +53,29 @@ type SupplierCostInput struct {
 // Anomalies latch a separate durable gate; neither configuration nor retries
 // can clear it. No automatic thaw, credit, wallet change, or external I/O.
 func ImportSupplierCost(ctx context.Context, db *gorm.DB, channelID int, input SupplierCostInput) (SupplierCostStatement, error) {
-	if channelID < 1 || !input.Confirmed || input.Currency != "USD" || len(input.Account) < 1 || len(input.Account) > 128 || len(input.Bill) < 1 || len(input.Bill) > 128 || len(input.Line) < 1 || len(input.Line) > 128 || len(input.Evidence) < 16 || len(input.Evidence) > 256 || input.ActualMicros < 0 || input.ActualMicros > MaxUpstreamBudgetMicros || (input.EstimatedMicros != nil && (*input.EstimatedMicros < 0 || *input.EstimatedMicros > MaxUpstreamBudgetMicros)) {
+	if channelID < 1 || !input.Confirmed || (input.Currency != UpstreamBudgetCurrencyUSD && input.Currency != UpstreamBudgetCurrencyCNY) || len(input.Account) < 1 || len(input.Account) > 128 || len(input.Bill) < 1 || len(input.Bill) > 128 || len(input.Line) < 1 || len(input.Line) > 128 || len(input.Evidence) < 16 || len(input.Evidence) > 256 || input.ActualMicros < 0 || input.ActualMicros > MaxUpstreamBudgetMicros || (input.EstimatedMicros != nil && (*input.EstimatedMicros < 0 || *input.EstimatedMicros > MaxUpstreamBudgetMicros)) {
 		return SupplierCostStatement{}, ErrSupplierCost
 	}
 	idBytes, err := hex.DecodeString(input.ReservationID)
 	if err != nil || len(idBytes) != 16 || hex.EncodeToString(idBytes) != input.ReservationID {
 		return SupplierCostStatement{}, ErrSupplierCost
 	}
-	identity, _ := common.Marshal([]string{"openai", input.Account, input.Bill, input.Line, input.Currency})
+	// The final component of the legacy identity is fixed for compatibility,
+	// not a denomination. A bill line cannot be claimed twice in two currencies.
+	identity, _ := common.Marshal([]string{"openai", input.Account, input.Bill, input.Line, UpstreamBudgetCurrencyUSD})
 	idHash := sha256.Sum256(identity)
 	payload, _ := common.Marshal(input)
 	payloadHash := sha256.Sum256(payload)
 	accountHash := sha256.Sum256([]byte(input.Account))
 	evidenceHash := sha256.Sum256([]byte(input.Evidence))
 	row := SupplierCostStatement{ID: hex.EncodeToString(idHash[:]), ChannelID: channelID, ReservationID: input.ReservationID, AccountHash: hex.EncodeToString(accountHash[:]), InputHash: hex.EncodeToString(payloadHash[:]), EvidenceHash: hex.EncodeToString(evidenceHash[:]), ActualMicros: input.ActualMicros, EstimatedMicros: input.EstimatedMicros, State: "pending", CreatedAt: time.Now().Unix()}
+	if input.Currency == UpstreamBudgetCurrencyCNY {
+		row.Currency = input.Currency
+	}
 	conflict := false
 	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var policy UpstreamBudget
-		if lockForUpdate(tx).First(&policy, "channel_id = ?", channelID).Error != nil {
+		if lockForUpdate(tx).First(&policy, "channel_id = ?", channelID).Error != nil || upstreamBudgetCurrency(policy.Currency) != input.Currency {
 			return ErrSupplierCost
 		}
 		created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
@@ -105,6 +111,8 @@ func ImportSupplierCost(ctx context.Context, db *gorm.DB, channelID int, input S
 		switch {
 		case lookup != nil:
 			row.State, row.Alert = "unmatched", "reservation_not_found"
+		case upstreamBudgetCurrency(reservation.Currency) != input.Currency:
+			return ErrSupplierCost
 		case reservation.State == "held":
 			row.State, row.Alert = "in_flight", "attempt_not_finished"
 		default:
@@ -115,7 +123,7 @@ func ImportSupplierCost(ctx context.Context, db *gorm.DB, channelID int, input S
 			}
 			if count != 0 {
 				row.State, row.Alert = "unmatched", "duplicate_reservation"
-			} else if ReconcileUpstreamCost(ctx, tx, reservation.ID, input.ActualMicros, input.Evidence) != nil {
+			} else if reconcileUpstreamCost(ctx, tx, reservation.ID, input.Currency, input.ActualMicros, input.Evidence) != nil {
 				row.State, row.Alert = "unmatched", "settlement_conflict"
 			} else {
 				row.State, row.Alert, row.SettledReservationID = "settled", "", &reservation.ID

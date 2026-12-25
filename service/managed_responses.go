@@ -76,6 +76,19 @@ func admitManagedResponses(c *gin.Context, req *http.Request, ch *model.Channel,
 // Stateless text turns only. The operator's confirmed ceiling must cover the
 // full uncached context and output cap; a byte bound is not a token estimate.
 func boundResponsesRequest(fields map[string]json.RawMessage, p model.UpstreamBudget, requestedModel string) bool {
+	if p.Currency == model.UpstreamBudgetCurrencyCNY {
+		// The one-attempt pilot is plain streamed text, not a general Responses plan.
+		if string(fields["stream"]) != "true" || common.GetJsonType(fields["input"]) != "string" {
+			return false
+		}
+		for key := range fields {
+			switch key {
+			case "model", "input", "stream", "store", "max_output_tokens":
+			default:
+				return false
+			}
+		}
+	}
 	for key := range fields {
 		switch key {
 		case "model", "input", "instructions", "stream", "store", "max_output_tokens", "reasoning", "include", "text",

@@ -137,7 +137,8 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 	}
 	requestedModel := p.Model
 	oversizeErr := model.ErrUpstreamBudget
-	if p.Provider == model.ResponsesBudgetProvider {
+	responses := p.IsResponses()
+	if responses {
 		requestedModel = c.GetString("original_model")
 		oversizeErr = common.ErrRequestBodyTooLarge
 		if channelType != constant.ChannelTypeOpenAI || !admitManagedResponses(c, req, &channel, p, requestedModel) {
@@ -171,7 +172,7 @@ func BeginUpstreamBudget(c *gin.Context, req *http.Request, channelID, channelTy
 	if common.Unmarshal(data, &fields) != nil {
 		return nil, model.ErrUpstreamBudget
 	}
-	if p.Provider == model.ResponsesBudgetProvider {
+	if responses {
 		if !boundResponsesRequest(fields, p, requestedModel) {
 			return nil, model.ErrUpstreamBudget
 		}

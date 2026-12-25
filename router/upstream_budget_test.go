@@ -23,6 +23,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/internal/testchannel"
 	"github.com/QuantumNous/new-api/middleware"
@@ -1362,6 +1363,113 @@ func TestSupplierCostDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func TestUpstreamBudgetCNYOnceDatabaseMatrix(t *testing.T) {
+	const ceiling = int64(10_000_000)
+	for _, kind := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(kind, func(t *testing.T) {
+			db := setupUpstreamBudgetDB(t, kind)
+			require.NoError(t, db.AutoMigrate(&model.UpstreamBudget{}, &model.UpstreamCostReservation{}, &model.SupplierCostStatement{}))
+			ch := model.Channel{Type: constant.ChannelTypeOpenAI, CredentialRef: "synthetic-cny-reference", Name: "synthetic-cny-one-shot", Status: common.ChannelStatusManuallyDisabled}
+			require.NoError(t, db.Create(&ch).Error)
+			t.Cleanup(func() {
+				require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.SupplierCostStatement{}).Error)
+				require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.UpstreamCostReservation{}).Error)
+				require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.UpstreamBudget{}).Error)
+				require.NoError(t, db.Delete(&ch).Error)
+			})
+			ctx := t.Context()
+			policy := model.UpstreamBudget{ChannelID: ch.Id, Provider: model.ResponsesBudgetProvider, Currency: "CNY", Enabled: true, LimitMicros: ceiling, AttemptCeilingMicros: ceiling, Model: "synthetic-cny-model", MaxRequestBytes: 1024, MaxOutputTokens: 128, ValidUntil: time.Now().Unix() + 1800, CeilingConfirmed: true, CostBasisHash: strings.Repeat("c", 64)}
+			invalid := policy
+			invalid.Provider = "openai"
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(ctx, db, invalid, 0), model.ErrUpstreamBudget)
+			invalid = policy
+			invalid.AdditionalModelCeilings = model.AdditionalModelCeilings{"another": ceiling}
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(ctx, db, invalid, 0), model.ErrUpstreamBudget)
+			invalid = policy
+			invalid.LimitMicros--
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(ctx, db, invalid, 0), model.ErrUpstreamBudget)
+			require.NoError(t, model.ConfigureUpstreamBudget(ctx, db, policy, 0))
+			require.NoError(t, db.First(&policy, "channel_id = ?", ch.Id).Error)
+			require.True(t, policy.CanFundResponse(policy.Model))
+			invalid = policy
+			invalid.Currency = "USD"
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(ctx, db, invalid, policy.Revision), model.ErrUpstreamBudget)
+			_, err := model.ReserveUpstreamModelCost(ctx, db, invalid, policy.Model)
+			require.ErrorIs(t, err, model.ErrUpstreamBudget)
+
+			// Simultaneous callers cannot both reserve or reach the supplier.
+			type result struct {
+				attempt model.UpstreamCostReservation
+				err     error
+			}
+			results := make(chan result, 2)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for range cap(results) {
+				wg.Go(func() {
+					<-start
+					r, err := model.ReserveUpstreamModelCost(ctx, db, policy, policy.Model)
+					results <- result{r, err}
+				})
+			}
+			close(start)
+			wg.Wait()
+			close(results)
+			var booked []model.UpstreamCostReservation
+			for r := range results {
+				if r.err != nil {
+					require.ErrorIs(t, r.err, model.ErrUpstreamBudget)
+				} else {
+					booked = append(booked, r.attempt)
+				}
+			}
+			require.Len(t, booked, 1)
+			attempt := booked[0]
+			assert.Equal(t, "CNY", attempt.Currency)
+			assert.Equal(t, ceiling, attempt.CeilingMicros)
+			var saved model.UpstreamBudget
+			require.NoError(t, db.First(&saved, "channel_id = ?", ch.Id).Error)
+			assert.False(t, saved.CanFundResponse(policy.Model))
+			assert.Equal(t, ceiling, saved.HeldMicros)
+			assert.Zero(t, saved.ChargedMicros)
+			require.NoError(t, model.ChargeUpstreamCeiling(ctx, db, attempt.ID))
+			require.NoError(t, db.First(&saved, "channel_id = ?", ch.Id).Error)
+			assert.Equal(t, ceiling, saved.ChargedMicros, "without an invoice the entire ceiling is retained")
+			assert.Zero(t, saved.HeldMicros)
+			require.ErrorIs(t, model.ReconcileUpstreamCost(ctx, db, attempt.ID, 0, "synthetic-not-a-final-bill"), model.ErrUpstreamBudget)
+			input := model.SupplierCostInput{Account: "synthetic-cny-account", Bill: "synthetic-cny-bill", Line: kind, Currency: "USD", ReservationID: attempt.ID, ActualMicros: 125001, EstimatedMicros: common.GetPointer(int64(150000)), Evidence: "synthetic-cny-observed-invoice", Confirmed: true}
+			_, err = model.ImportSupplierCost(ctx, db, ch.Id, input)
+			require.ErrorIs(t, err, model.ErrSupplierCost)
+			input.Currency = "CNY"
+			statement, err := model.ImportSupplierCost(ctx, db, ch.Id, input)
+			require.NoError(t, err)
+			assert.Equal(t, "settled", statement.State)
+			assert.Equal(t, "CNY", statement.Currency)
+			assert.Equal(t, attempt.RequestID, statement.RequestID)
+			replayed, err := model.ImportSupplierCost(ctx, db, ch.Id, input)
+			require.NoError(t, err)
+			assert.Equal(t, statement.ID, replayed.ID)
+			require.NoError(t, db.First(&saved, "channel_id = ?", ch.Id).Error)
+			assert.Equal(t, input.ActualMicros, saved.ChargedMicros)
+			assert.False(t, saved.Enabled)
+			assert.False(t, saved.ReconciliationFrozen, "a valid bill is not a reconciliation anomaly")
+			require.ErrorIs(t, model.ConfigureUpstreamBudget(ctx, db, policy, saved.Revision), model.ErrUpstreamBudget, "editing the exhausted pilot must not rearm it")
+			_, err = model.ReserveUpstreamModelCost(ctx, db, policy, policy.Model)
+			require.ErrorIs(t, err, model.ErrUpstreamBudget)
+
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/statements", nil)
+			c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(ch.Id)}}
+			controller.ListSupplierCosts(c)
+			require.Equal(t, http.StatusOK, w.Code)
+			assert.Contains(t, w.Body.String(), `"currency":"CNY"`)
+			assert.Contains(t, w.Body.String(), `"observed_supplier_cost_micros":125001`)
+			assert.NotContains(t, w.Body.String(), `"observed_supplier_cost_usd_micros"`)
+		})
+	}
+}
+
 func TestSupplierCostLegacyReconcileRoutes(t *testing.T) {
 	for _, kind := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(kind, func(t *testing.T) {
@@ -2286,6 +2394,9 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 				head, err := store.Create(t.Context(), credentials.Principal{TenantID: "default", UserID: "1", PlatformOperator: true}, true, "openai", "channel_key_bundle", "relay", []byte("synthetic-"+name))
 				require.NoError(t, err)
 				next := model.Channel{Type: ch.Type, Name: name, CredentialRef: head.ID, Status: common.ChannelStatusManuallyDisabled, Models: "synthetic-" + name, Group: ch.Group, BaseURL: common.GetPointer("https://" + name + ".invalid")}
+				if name == "second" {
+					next.Group = "synthetic-cny-pilot"
+				}
 				require.NoError(t, db.Create(&next).Error)
 				t.Cleanup(func() {
 					require.NoError(t, db.Where("channel_id = ?", next.Id).Delete(&model.UpstreamCostReservation{}).Error)
@@ -2294,6 +2405,10 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 				})
 				policy := p
 				policy.ChannelID, policy.Model, policy.LimitMicros = next.Id, next.Models, 10
+				if name == "second" {
+					policy.Currency, policy.LimitMicros, policy.AttemptCeilingMicros = "CNY", 10_000_000, 10_000_000
+					policy.MaxRequestBytes = 1024
+				}
 				if name == "third" {
 					policy.MaxRequestBytes = 2 << 20
 				}
@@ -2333,8 +2448,6 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 			c.Set("token_id", 1)
 			c.Set("token_model_limit_enabled", true)
 			c.Set("token_model_limit", map[string]bool{ch.Models: true, channels[1].Models: true, channels[2].Models: true})
-			common.SetContextKey(c, constant.ContextKeyTokenGroup, ch.Group)
-			common.SetContextKey(c, constant.ContextKeyUsingGroup, ch.Group)
 			defer service.ReleaseChannelCredentialRequest(c)
 			if kind != "sqlite" {
 				prices := ratio_setting.ModelPrice2JSONString()
@@ -2343,13 +2456,15 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 			}
 			for _, candidate := range channels {
 				c.Set("original_model", candidate.Models)
+				common.SetContextKey(c, constant.ContextKeyTokenGroup, candidate.Group)
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, candidate.Group)
 				bound, err := service.BindChannelCredentialRequest(c, &candidate, 1)
 				require.NoError(t, err)
 				input := "hi"
 				if candidate.Id == channels[2].Id {
 					input = strings.Repeat("a", 1<<20)
 				}
-				body := fmt.Sprintf(`{"model":%q,"input":%q}`, candidate.Models, input)
+				body := fmt.Sprintf(`{"model":%q,"input":%q,"stream":true}`, candidate.Models, input)
 				req, err := http.NewRequest(http.MethodPost, candidate.GetBaseURL()+"/v1/responses", strings.NewReader(body))
 				require.NoError(t, err)
 				req.Header.Set("Authorization", "Bearer wrong-synthetic-bearer")
@@ -2373,7 +2488,7 @@ func TestUpstreamBudgetManagedResponses(t *testing.T) {
 				attempt.Finish()
 				var saved model.UpstreamBudget
 				require.NoError(t, db.First(&saved, "channel_id = ?", candidate.Id).Error)
-				assert.EqualValues(t, 10, saved.ChargedMicros)
+				assert.Equal(t, saved.AttemptCeilingMicros, saved.ChargedMicros)
 				assert.Zero(t, saved.HeldMicros)
 			}
 			service.ReleaseChannelCredentialRequest(c)
@@ -2392,6 +2507,11 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, channels []model.Chann
 	require.NoError(t, db.Create(&user).Error)
 	token := model.Token{UserId: user.Id, Key: "syntheticresponsesclient", Status: 1, ExpiredTime: -1, RemainQuota: 1000000, Group: ch.Group, ModelLimitsEnabled: true, ModelLimits: ch.Models}
 	require.NoError(t, db.Create(&token).Error)
+	pilot := channels[1]
+	pilotUser := model.User{Username: "synthetic-cny-client", Role: 1, Status: 1, Group: pilot.Group, Quota: 1000000, AffCode: "cny-pilot"}
+	require.NoError(t, db.Create(&pilotUser).Error)
+	pilotToken := model.Token{UserId: pilotUser.Id, Key: "syntheticcnyclient", Status: 1, ExpiredTime: time.Now().Unix() + 1800, RemainQuota: 100000, Group: pilot.Group, ModelLimitsEnabled: true, ModelLimits: pilot.Models}
+	require.NoError(t, db.Create(&pilotToken).Error)
 	for _, candidate := range channels {
 		require.NoError(t, db.Create(&model.Ability{ChannelId: candidate.Id, Group: candidate.Group, Model: candidate.Models, Enabled: true}).Error)
 	}
@@ -2408,7 +2528,7 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, channels []model.Chann
 	require.NoError(t, err)
 	expressionJSON, err := common.Marshal(expressions)
 	require.NoError(t, err)
-	settings := map[string]string{"billing_setting.billing_mode": string(modeJSON), "billing_setting.billing_expr": string(expressionJSON), "group_ratio_setting.group_ratio": `{"default":1}`}
+	settings := map[string]string{"billing_setting.billing_mode": string(modeJSON), "billing_setting.billing_expr": string(expressionJSON), "group_ratio_setting.group_ratio": fmt.Sprintf(`{"default":1,%q:1}`, pilot.Group)}
 	require.NoError(t, config.GlobalConfig.LoadFromDB(settings))
 	retries, memory, batch, logs, timeout, unit := common.RetryTimes, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.StreamingTimeout, common.QuotaPerUnit
 	common.RetryTimes, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.StreamingTimeout, common.QuotaPerUnit = 2, false, false, true, 30, 500000
@@ -2456,15 +2576,16 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, channels []model.Chann
 	engine := gin.New()
 	engine.Use(middleware.RequestId())
 	SetTaskPluginProtocolRouter(engine)
-	send := func(data string) *httptest.ResponseRecorder {
+	sendWithToken := func(data, key string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(data))
-		req.Header.Set("Authorization", "Bearer "+token.Key)
+		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		engine.ServeHTTP(w, req)
 		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
 		return w
 	}
+	send := func(data string) *httptest.ResponseRecorder { return sendWithToken(data, token.Key) }
 	const first = `{"model":"synthetic-model","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`
 	const followup = `{"model":"synthetic-model","stream":true,"max_output_tokens":32,"input":[{"type":"function_call","call_id":"call_1","arguments":"{}","name":"lookup"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`
 	for _, denied := range []struct {
@@ -2571,14 +2692,27 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, channels []model.Chann
 	assert.Equal(t, 1000000-160, user.Quota)
 	assert.Equal(t, 1000000-160, token.RemainQuota)
 
-	// Same ordinary key, independent credentials and budgets. A is disabled,
-	// B gets exactly one attempt, and exhaustion of B must not affect C.
+	// A is disabled. B can be reached only by the private group's key in
+	// this fixture, and exhausting B must not affect the independent C.
 	require.NoError(t, db.Model(&ch).Update("status", common.ChannelStatusManuallyDisabled).Error)
-	second := strings.Replace(first, ch.Models, channels[1].Models, 1)
+	second := fmt.Sprintf(`{"model":%q,"input":"Reply only OK","store":false,"stream":true,"max_output_tokens":64}`, pilot.Models)
 	require.GreaterOrEqual(t, send(second).Code, 400, "single-model key cannot select B")
 	require.Equal(t, 4, sends)
 	require.NoError(t, db.Model(&token).Update("model_limits", strings.Join([]string{ch.Models, channels[1].Models, channels[2].Models}, ",")).Error)
 	require.GreaterOrEqual(t, send(first).Code, 400, "disabled A must not fail over to B or C")
+	require.GreaterOrEqual(t, send(second).Code, 400, "a token outside the pilot group cannot route to it")
+	require.NoError(t, db.Model(&token).Update("group", pilot.Group).Error)
+	require.Equal(t, http.StatusForbidden, send(second).Code, "a default user cannot claim the pilot group")
+	require.NoError(t, db.Model(&token).Update("group", ch.Group).Error)
+	for _, bad := range []string{
+		strings.Replace(second, `"stream":true`, `"stream":false`, 1),
+		strings.Replace(second, `"store":false`, `"store":true`, 1),
+		strings.Replace(second, `"max_output_tokens":64`, `"max_output_tokens":65`, 1),
+		strings.TrimSuffix(second, "}") + `,"tools":[{"type":"web_search"}]}`,
+	} {
+		require.GreaterOrEqual(t, sendWithToken(bad, pilotToken.Key).Code, 400)
+	}
+	require.Equal(t, 4, sends, "rejected requests must not reach the supplier")
 	for i, candidate := range channels[1:] {
 		client.Transport = pilotTransport(func(req *http.Request) (*http.Response, error) {
 			sends++
@@ -2586,28 +2720,44 @@ func testManagedResponsesRelay(t *testing.T, db *gorm.DB, channels []model.Chann
 			require.True(t, req.Header.Get("Authorization") == "Bearer synthetic-"+candidate.Name)
 			data, err := io.ReadAll(req.Body)
 			require.NoError(t, err)
-			require.True(t, strings.Contains(string(data), `"type":"namespace"`))
+			if i == 0 {
+				var held model.UpstreamCostReservation
+				require.NoError(t, db.Where("channel_id = ? AND state = ?", candidate.Id, "held").First(&held).Error)
+				assert.Equal(t, "CNY", held.Currency)
+				assert.EqualValues(t, 10_000_000, held.CeilingMicros)
+				assert.Contains(t, string(data), `"input":"Reply only OK"`)
+				assert.Contains(t, string(data), `"store":false`)
+				assert.NotContains(t, string(data), `"tools"`)
+			} else {
+				require.True(t, strings.Contains(string(data), `"type":"namespace"`))
+			}
 			if i == 1 {
 				require.Greater(t, len(data), 1<<20)
 				require.True(t, strings.Contains(string(data), `"type":"additional_tools"`))
 			}
 			terminal := fmt.Sprintf(`{"type":"response.completed","response":{"status":"completed","model":%q,"usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}`, candidate.Models)
-			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + terminal + "\n\n"))}, nil
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\ndata: " + terminal + "\n\n"))}, nil
 		})
-		body := strings.Replace(top, ch.Models, candidate.Models, 1)
+		body, key := second, pilotToken.Key
 		if i == 1 {
 			body = strings.Replace(inline, ch.Models, candidate.Models, 1)
 			body = strings.Replace(body, `"hi"`, `"`+strings.Repeat(" abcdefghijklmnopqrstuvwxyz", 40000)+`"`, 1)
+			key = token.Key
 		}
-		w := send(body)
+		w := sendWithToken(body, key)
 		require.Equal(t, 200, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), `"delta":"OK"`)
 		require.Contains(t, w.Body.String(), "response.completed")
-		require.GreaterOrEqual(t, send(body).Code, 400)
+		require.GreaterOrEqual(t, sendWithToken(body, key).Code, 400)
 		require.Equal(t, 5+i, sends)
 		var saved model.UpstreamBudget
 		require.NoError(t, db.First(&saved, "channel_id = ?", candidate.Id).Error)
-		assert.EqualValues(t, 10, saved.ChargedMicros)
+		assert.Equal(t, saved.AttemptCeilingMicros, saved.ChargedMicros)
 		assert.Zero(t, saved.HeldMicros)
+		if i == 0 {
+			assert.Equal(t, "CNY", saved.Currency)
+			assert.False(t, saved.Enabled)
+		}
 	}
 
 	// The original channel has eight micros left after reconciliation. A second

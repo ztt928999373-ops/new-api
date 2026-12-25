@@ -29,8 +29,10 @@ const signedAmount = z
   .int()
   .min(-9_000_000_000_000_000)
   .max(9_000_000_000_000_000)
+const supplierCurrency = z.enum(['USD', 'CNY'])
 const budgetSchema = z.object({
   channel_id: z.number().int().positive(),
+  currency: supplierCurrency.default('USD'),
   enabled: z.boolean(),
   limit_micros: amount,
   held_micros: amount,
@@ -40,17 +42,45 @@ const budgetSchema = z.object({
   model: z.string(),
   revision: z.number().int(),
 })
-const statementSchema = z.object({
+const statementBase = z.object({
   id: z.string(),
   channel_id: z.number().int(),
   state: z.string(),
   alert: z.string(),
-  observed_supplier_cost_usd_micros: amount,
-  operator_estimated_cost_usd_micros: amount.nullable(),
-  actual_minus_estimate_usd_micros: signedAmount.nullable(),
-  reserved_ceiling_usd_micros: amount,
   created_at: z.number().int(),
 })
+const statementSchema = z.union([
+  statementBase.extend({
+    currency: z.literal('CNY'),
+    observed_supplier_cost_micros: amount,
+    operator_estimated_cost_micros: amount.nullable(),
+    actual_minus_estimate_micros: signedAmount.nullable(),
+    reserved_ceiling_micros: amount,
+  }),
+  statementBase
+    .extend({
+      currency: z.literal('USD').default('USD'),
+      observed_supplier_cost_usd_micros: amount,
+      operator_estimated_cost_usd_micros: amount.nullable(),
+      actual_minus_estimate_usd_micros: signedAmount.nullable(),
+      reserved_ceiling_usd_micros: amount,
+    })
+    .transform(
+      ({
+        observed_supplier_cost_usd_micros,
+        operator_estimated_cost_usd_micros,
+        actual_minus_estimate_usd_micros,
+        reserved_ceiling_usd_micros,
+        ...row
+      }) => ({
+        ...row,
+        observed_supplier_cost_micros: observed_supplier_cost_usd_micros,
+        operator_estimated_cost_micros: operator_estimated_cost_usd_micros,
+        actual_minus_estimate_micros: actual_minus_estimate_usd_micros,
+        reserved_ceiling_micros: reserved_ceiling_usd_micros,
+      })
+    ),
+])
 const statementsSchema = z.object({
   data: z
     .array(statementSchema)
@@ -208,10 +238,13 @@ export async function readStatements(
 }
 
 // Wallet formatters apply configurable currency conversion and rounding. These
-// supplier USD micro-units require exact six-decimal, non-converted display.
-export function formatUSDmicros(value: number | null): string {
+// supplier micro-units require exact six-decimal display in the original currency.
+export function formatSupplierMicros(
+  value: number | null,
+  currency: z.infer<typeof supplierCurrency>
+): string {
   if (value === null || !Number.isSafeInteger(value)) return '—'
   const integer = BigInt(value)
   const absolute = integer < 0n ? -integer : integer
-  return `USD ${integer < 0n ? '-' : ''}${absolute / 1_000_000n}.${String(absolute % 1_000_000n).padStart(6, '0')}`
+  return `${currency} ${integer < 0n ? '-' : ''}${absolute / 1_000_000n}.${String(absolute % 1_000_000n).padStart(6, '0')}`
 }

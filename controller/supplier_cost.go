@@ -37,7 +37,7 @@ func ImportSupplierCost(c *gin.Context) {
 	if err != nil {
 		c.JSON(409, gin.H{"success": false, "code": "SUPPLIER_BILL_CONFLICT"})
 	} else {
-		c.JSON(200, gin.H{"success": true, "data": row, "verification": "operator_attested_not_independently_verified"})
+		c.JSON(200, gin.H{"success": true, "data": supplierCostResponse(row), "verification": "operator_attested_not_independently_verified"})
 	}
 	// Capture the final status, including rejected conflicts. Raw evidence,
 	// account and bill IDs never enter the generic operation audit.
@@ -122,7 +122,30 @@ func ListSupplierCosts(c *gin.Context) {
 			charges, chargeStatus = charges[:500], "truncated_references_not_totals"
 		}
 	}
-	c.JSON(200, gin.H{"success": true, "data": rows, "page": page, "page_size": 50, "total": total, "time_basis": "statement_recorded_at_not_supplier_usage_period", "user_charge_references": charges, "user_charge_unit": "quota", "user_charge_status": chargeStatus,
+	statements := make([]any, 0, len(rows))
+	for _, row := range rows {
+		statements = append(statements, supplierCostResponse(row))
+	}
+	c.JSON(200, gin.H{"success": true, "data": statements, "page": page, "page_size": 50, "total": total, "time_basis": "statement_recorded_at_not_supplier_usage_period", "user_charge_references": charges, "user_charge_unit": "quota", "user_charge_status": chargeStatus,
 		"platform_revenue_usd_micros": nil, "gross_profit_usd_micros": nil,
 		"revenue_status": "unknown_without_revenue_allocation", "verification": "operator_attested_not_independently_verified", "supplier_account_hard_limit": "not_connected"})
+}
+
+// Keep the released USD response for USD rows. Other currencies must never
+// populate fields whose names promise USD.
+func supplierCostResponse(row model.SupplierCostStatement) any {
+	if row.Currency == "" || row.Currency == model.UpstreamBudgetCurrencyUSD {
+		return row
+	}
+	return struct {
+		model.SupplierCostStatement
+		LegacyActual    *int64 `json:"observed_supplier_cost_usd_micros,omitempty"`
+		LegacyEstimate  *int64 `json:"operator_estimated_cost_usd_micros,omitempty"`
+		LegacyDelta     *int64 `json:"actual_minus_estimate_usd_micros,omitempty"`
+		LegacyCeiling   *int64 `json:"reserved_ceiling_usd_micros,omitempty"`
+		ObservedMicros  int64  `json:"observed_supplier_cost_micros"`
+		EstimatedMicros *int64 `json:"operator_estimated_cost_micros"`
+		DeltaMicros     *int64 `json:"actual_minus_estimate_micros"`
+		CeilingMicros   int64  `json:"reserved_ceiling_micros"`
+	}{SupplierCostStatement: row, ObservedMicros: row.ActualMicros, EstimatedMicros: row.EstimatedMicros, DeltaMicros: row.DeltaMicros, CeilingMicros: row.CeilingMicros}
 }

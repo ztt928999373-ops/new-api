@@ -36,7 +36,7 @@ import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { CostManagement } from '..'
-import { formatUSDmicros } from '../api'
+import { formatSupplierMicros } from '../api'
 
 const originalAuth = useAuthStore.getState().auth
 const clients: QueryClient[] = []
@@ -201,6 +201,43 @@ it('shows exact internal and unverified accounting sources without key disclosur
   ).toBeVisible()
 })
 
+it('renders a CNY pilot budget and bill in source currency without converting either', async () => {
+  const originalGet = vi.mocked(api.get).getMockImplementation()
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/channel/1/upstream-budget') {
+      return {
+        data: {
+          success: true,
+          data: { ...policy, currency: 'CNY', limit_micros: 10000000 },
+        },
+      }
+    }
+    if (url === '/api/channel/1/upstream-budget/statements') {
+      const yuan = {
+        id: 'synthetic-cny',
+        channel_id: 1,
+        currency: 'CNY',
+        state: 'settled',
+        alert: '',
+        created_at: 1700000000,
+        observed_supplier_cost_micros: 125001,
+        operator_estimated_cost_micros: 150000,
+        actual_minus_estimate_micros: -24999,
+        reserved_ceiling_micros: 10000000,
+      }
+      return { data: { ...billResponse, data: [yuan] } }
+    }
+    if (!originalGet) throw new Error('Expected default API fixture')
+    return originalGet(url, config)
+  })
+  showPage()
+  await chooseChannel()
+  expect(await screen.findByText('CNY 10.000000')).toBeVisible()
+  expect(await screen.findByText('CNY 0.125001')).toBeVisible()
+  expect(screen.getByText('CNY -0.024999')).toBeVisible()
+  expect(screen.queryByText(/USD /)).not.toBeInTheDocument()
+})
+
 it('switches channels and sends time/state/alert filters to the correct GET endpoint', async () => {
   showPage()
   await chooseChannel()
@@ -302,11 +339,13 @@ it('shows failed or incompatible responses as unavailable and hides previously l
 })
 
 it('preserves six decimal micro-units and rejects unsafe display integers', () => {
-  expect(formatUSDmicros(1)).toBe('USD 0.000001')
-  expect(formatUSDmicros(-1)).toBe('USD -0.000001')
-  expect(formatUSDmicros(9000000000000000)).toBe('USD 9000000000.000000')
-  expect(formatUSDmicros(Number.MAX_SAFE_INTEGER + 1)).toBe('—')
-  expect(formatUSDmicros(null)).toBe('—')
+  expect(formatSupplierMicros(1, 'USD')).toBe('USD 0.000001')
+  expect(formatSupplierMicros(-1, 'USD')).toBe('USD -0.000001')
+  expect(formatSupplierMicros(9000000000000000, 'USD')).toBe(
+    'USD 9000000000.000000'
+  )
+  expect(formatSupplierMicros(Number.MAX_SAFE_INTEGER + 1, 'USD')).toBe('—')
+  expect(formatSupplierMicros(null, 'USD')).toBe('—')
 })
 
 it('uses the real Chinese locale resource after language switching without changing USD amounts', async () => {

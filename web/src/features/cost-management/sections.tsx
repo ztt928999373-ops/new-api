@@ -29,7 +29,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import dayjs from '@/lib/dayjs'
 import { formatNumber } from '@/lib/format'
 
-import { formatUSDmicros, type Budget, type Statements } from './api'
+import { formatSupplierMicros, type Budget, type Statements } from './api'
 
 const reviewLabels: Record<string, string> = {
   pending: 'Pending review',
@@ -97,7 +97,7 @@ export function BudgetSummary(props: { budget: Budget }) {
             </CardHeader>
             <CardContent>
               <p className='font-mono text-xl tabular-nums'>
-                {formatUSDmicros(value)}
+                {formatSupplierMicros(value, budget.currency)}
               </p>
             </CardContent>
           </Card>
@@ -157,19 +157,28 @@ export function StatementList(props: {
             id: 'observed',
             header: t('Unverified supplier observation'),
             cell: (row) =>
-              formatUSDmicros(row.observed_supplier_cost_usd_micros),
+              formatSupplierMicros(
+                row.observed_supplier_cost_micros,
+                row.currency
+              ),
           },
           {
             id: 'estimated',
             header: t('Operator cost estimate'),
             cell: (row) =>
-              formatUSDmicros(row.operator_estimated_cost_usd_micros),
+              formatSupplierMicros(
+                row.operator_estimated_cost_micros,
+                row.currency
+              ),
           },
           {
             id: 'delta',
             header: t('Observation minus estimate'),
             cell: (row) =>
-              formatUSDmicros(row.actual_minus_estimate_usd_micros),
+              formatSupplierMicros(
+                row.actual_minus_estimate_micros,
+                row.currency
+              ),
           },
           {
             id: 'review',

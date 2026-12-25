@@ -19,15 +19,44 @@ import (
 
 var ErrUpstreamBudget = errors.New("upstream budget unavailable")
 
-// All amounts are USD micro-units, independent of wallet quota. Charged is
-// conservatively allocated liability, NOT a measured supplier invoice.
+// Amounts are millionths of the policy currency, independent of wallet quota.
+// Charged is allocated liability, NOT an independently observed invoice.
 const MaxUpstreamBudgetMicros int64 = 9_000_000_000_000_000
+
+const (
+	UpstreamBudgetCurrencyUSD = "USD"
+	UpstreamBudgetCurrencyCNY = "CNY"
+)
+
+// Rows from before currency support are USD; a nonempty currency is never
+// inferred or converted. Leave the historical rows and magnitudes unchanged.
+func upstreamBudgetCurrency(currency string) string {
+	if currency == "" {
+		return UpstreamBudgetCurrencyUSD
+	}
+	return currency
+}
+
+func upstreamBudgetCurrencyScope(query *gorm.DB, currency string) *gorm.DB {
+	if currency == UpstreamBudgetCurrencyUSD {
+		return query.Where("(currency = ? OR currency = '' OR currency IS NULL)", currency)
+	}
+	return query.Where("currency = ?", currency)
+}
 
 // A separate, opt-in policy, not an extension of the Chat pilot's permissions.
 const ResponsesBudgetProvider = "openai_responses"
 
+// Persist a distinct policy family for the CNY pilot so older binaries cannot
+// authorize it under their USD-only Responses gate after a rollback.
+const cnyResponsesBudgetProvider = "openai_responses_cny_pilot"
+
+func (p UpstreamBudget) IsResponses() bool {
+	return p.Provider == ResponsesBudgetProvider || p.Provider == cnyResponsesBudgetProvider
+}
+
 // AdditionalModelCeilings maps explicitly reviewed Responses models to the
-// maximum supplier cost per attempt, in micro-USD. The original model retains
+// maximum supplier cost per attempt, in policy currency micro-units. The original model retains
 // its original ceiling. The set is independent of supplier discovery.
 type AdditionalModelCeilings map[string]int64
 
@@ -69,7 +98,16 @@ var responsesModelID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`
 func ValidResponsesModelID(name string) bool { return responsesModelID.MatchString(name) }
 
 func (p UpstreamBudget) ResponsesCeiling(name string) (int64, bool) {
-	if p.Provider != ResponsesBudgetProvider || !ValidResponsesModelID(name) {
+	if !p.IsResponses() || !ValidResponsesModelID(name) {
+		return 0, false
+	}
+	switch {
+	case p.Provider == ResponsesBudgetProvider && upstreamBudgetCurrency(p.Currency) == UpstreamBudgetCurrencyUSD:
+	case p.Provider == cnyResponsesBudgetProvider && p.Currency == UpstreamBudgetCurrencyCNY:
+		if name != p.Model || len(p.AdditionalModelCeilings) != 0 {
+			return 0, false
+		}
+	default:
 		return 0, false
 	}
 	amount, extra := p.AdditionalModelCeilings[name]
@@ -83,21 +121,23 @@ func (p UpstreamBudget) ResponsesCeiling(name string) (int64, bool) {
 }
 
 type UpstreamBudget struct {
-	ChannelID            int    `gorm:"primaryKey;autoIncrement:false" json:"channel_id"`
-	Provider             string `gorm:"size:32" json:"provider"`
-	Enabled              bool   `json:"enabled"`
-	Revision             int64  `json:"revision"`
-	LimitMicros          int64  `json:"limit_micros"`
-	HeldMicros           int64  `json:"held_micros"`
-	ChargedMicros        int64  `json:"allocated_liability_micros"`
-	AttemptCeilingMicros int64  `json:"attempt_ceiling_micros"`
-	Model                string `gorm:"size:128" json:"model"`
-	MaxRequestBytes      int64  `json:"max_request_bytes"`
-	MaxOutputTokens      int64  `json:"max_output_tokens"`
-	ValidUntil           int64  `json:"valid_until"`
-	CeilingConfirmed     bool   `json:"ceiling_confirmed"`
-	CostBasisHash        string `gorm:"size:64" json:"cost_basis_hash"`
-	ReconciliationFrozen bool   `json:"reconciliation_frozen"`
+	ChannelID             int    `gorm:"primaryKey;autoIncrement:false" json:"channel_id"`
+	Provider              string `gorm:"size:32" json:"provider"`
+	Currency              string `gorm:"size:3" json:"currency,omitempty"`
+	Enabled               bool   `json:"enabled"`
+	Revision              int64  `json:"revision"`
+	LimitMicros           int64  `json:"limit_micros"`
+	HeldMicros            int64  `json:"held_micros"`
+	ChargedMicros         int64  `json:"allocated_liability_micros"`
+	AttemptCeilingMicros  int64  `json:"attempt_ceiling_micros"`
+	Model                 string `gorm:"size:128" json:"model"`
+	MaxRequestBytes       int64  `json:"max_request_bytes"`
+	MaxOutputTokens       int64  `json:"max_output_tokens"`
+	ValidUntil            int64  `json:"valid_until"`
+	CeilingConfirmed      bool   `json:"ceiling_confirmed"`
+	CostBasisHash         string `gorm:"size:64" json:"cost_basis_hash"`
+	ReconciliationFrozen  bool   `json:"reconciliation_frozen"`
+	SingleAttemptConsumed bool   `json:"single_attempt_consumed,omitempty"`
 
 	AdditionalModelCeilings AdditionalModelCeilings `gorm:"type:text" json:"additional_model_ceilings,omitempty"`
 }
@@ -106,7 +146,7 @@ type UpstreamBudget struct {
 // atomically claim the exact model ceiling under the same policy revision.
 func (p UpstreamBudget) CanFundResponse(name string) bool {
 	amount, ok := p.ResponsesCeiling(name)
-	return ok && p.Enabled && p.CeilingConfirmed && len(p.CostBasisHash) == 64 && !p.ReconciliationFrozen &&
+	return ok && p.Enabled && !p.SingleAttemptConsumed && p.CeilingConfirmed && len(p.CostBasisHash) == 64 && !p.ReconciliationFrozen &&
 		p.ValidUntil > time.Now().Unix() && p.ValidRequestLimit() && p.MaxOutputTokens >= 1 && p.MaxOutputTokens <= 32768 &&
 		p.LimitMicros <= MaxUpstreamBudgetMicros && p.ChargedMicros >= 0 && p.ChargedMicros <= p.LimitMicros &&
 		p.HeldMicros >= 0 && p.HeldMicros <= p.LimitMicros-p.ChargedMicros-amount
@@ -116,7 +156,7 @@ func (p UpstreamBudget) CanFundResponse(name string) bool {
 // raise a channel's confirmed byte allowance implicitly.
 func (p UpstreamBudget) ValidRequestLimit() bool {
 	ceiling := int64(1 << 20)
-	if p.Provider == ResponsesBudgetProvider {
+	if p.IsResponses() {
 		ceiling = 2 << 20
 	}
 	return p.MaxRequestBytes >= 1 && p.MaxRequestBytes <= ceiling
@@ -126,6 +166,7 @@ type UpstreamCostReservation struct {
 	ID             string `gorm:"primaryKey;size:64" json:"id"`
 	ChannelID      int    `gorm:"index" json:"channel_id"`
 	PolicyRevision int64  `json:"policy_revision"`
+	Currency       string `gorm:"size:3" json:"currency,omitempty"`
 	CeilingMicros  int64  `json:"ceiling_micros"`
 	SettledMicros  int64  `json:"settled_micros"`
 	State          string `gorm:"size:32;index" json:"state"`
@@ -148,7 +189,21 @@ func BudgetForModelPublication(tx *gorm.DB, channelID int) (UpstreamBudget, erro
 
 func ConfigureUpstreamBudget(ctx context.Context, db *gorm.DB, policy UpstreamBudget, expected int64) error {
 	now := time.Now().Unix()
-	if len(policy.AdditionalModelCeilings) > 255 || (policy.Provider == ResponsesBudgetProvider && !ValidResponsesModelID(policy.Model)) {
+	currency := upstreamBudgetCurrency(policy.Currency)
+	switch currency {
+	case UpstreamBudgetCurrencyUSD:
+		if policy.Provider == cnyResponsesBudgetProvider {
+			return ErrUpstreamBudget
+		}
+	case UpstreamBudgetCurrencyCNY:
+		if !policy.IsResponses() || len(policy.AdditionalModelCeilings) != 0 {
+			return ErrUpstreamBudget
+		}
+		policy.Provider = cnyResponsesBudgetProvider
+	default:
+		return ErrUpstreamBudget
+	}
+	if len(policy.AdditionalModelCeilings) > 255 || (policy.IsResponses() && !ValidResponsesModelID(policy.Model)) {
 		return ErrUpstreamBudget
 	}
 	for name := range policy.AdditionalModelCeilings {
@@ -173,10 +228,10 @@ func ConfigureUpstreamBudget(ctx context.Context, db *gorm.DB, policy UpstreamBu
 		if channel.Type == constant.ChannelTypeAli && policy.Provider != "bailian" {
 			return ErrUpstreamBudget
 		}
-		if channel.Type == constant.ChannelTypeOpenAI && policy.Provider != "" && policy.Provider != "openai" && policy.Provider != ResponsesBudgetProvider {
+		if channel.Type == constant.ChannelTypeOpenAI && policy.Provider != "" && policy.Provider != "openai" && !policy.IsResponses() {
 			return ErrUpstreamBudget
 		}
-		if policy.Provider == ResponsesBudgetProvider && (channel.Key != "" || (expected == 0 && channel.Status != common.ChannelStatusManuallyDisabled)) {
+		if policy.IsResponses() && (channel.Key != "" || (expected == 0 && channel.Status != common.ChannelStatusManuallyDisabled)) {
 			return ErrUpstreamBudget
 		}
 		// Initial activation requires maintenance. Operators must drain calls
@@ -189,21 +244,32 @@ func ConfigureUpstreamBudget(ctx context.Context, db *gorm.DB, policy UpstreamBu
 		}
 		query := tx.Model(&UpstreamBudget{}).Where("channel_id = ? AND revision = ? AND held_micros <= ? - charged_micros", policy.ChannelID, expected, policy.LimitMicros)
 		// Never convert an existing pilot into a Responses channel or vice versa.
-		if expected > 0 && policy.Provider == ResponsesBudgetProvider {
-			query = query.Where("provider = ?", ResponsesBudgetProvider)
+		if expected > 0 && policy.IsResponses() {
+			query = query.Where("provider = ?", policy.Provider)
 		} else {
-			query = query.Where("(provider IS NULL OR provider <> ?)", ResponsesBudgetProvider)
+			query = query.Where("(provider IS NULL OR provider NOT IN ?)", []string{ResponsesBudgetProvider, cnyResponsesBudgetProvider})
+		}
+		// Currency is fixed at enrollment. Revision zero is the new empty
+		// row just created above, not a way to re-denominate an enrolled channel.
+		if expected == 0 {
+			query = query.Where("(currency = '' OR currency IS NULL)")
+		} else {
+			query = upstreamBudgetCurrencyScope(query, currency)
 		}
 		if policy.Enabled {
-			query = query.Where("(reconciliation_frozen = ? OR reconciliation_frozen IS NULL)", false)
+			query = query.Where("(reconciliation_frozen = ? OR reconciliation_frozen IS NULL) AND (single_attempt_consumed = ? OR single_attempt_consumed IS NULL)", false, false)
 		}
-		result := query.Updates(map[string]any{
+		values := map[string]any{
 			"provider": policy.Provider,
 			"enabled":  policy.Enabled, "revision": expected + 1, "limit_micros": policy.LimitMicros,
 			"attempt_ceiling_micros": policy.AttemptCeilingMicros, "model": policy.Model, "additional_model_ceilings": policy.AdditionalModelCeilings,
 			"max_request_bytes": policy.MaxRequestBytes, "max_output_tokens": policy.MaxOutputTokens, "valid_until": policy.ValidUntil,
 			"ceiling_confirmed": policy.CeilingConfirmed, "cost_basis_hash": policy.CostBasisHash,
-		})
+		}
+		if currency == UpstreamBudgetCurrencyCNY {
+			values["currency"] = currency
+		}
+		result := query.Updates(values)
 		if result.Error != nil || result.RowsAffected != 1 {
 			return ErrUpstreamBudget
 		}
@@ -230,7 +296,11 @@ func ReserveUpstreamModelCost(ctx context.Context, db *gorm.DB, policy UpstreamB
 		return UpstreamCostReservation{}, ErrUpstreamBudget
 	}
 	amount := policy.AttemptCeilingMicros
-	if policy.Provider == ResponsesBudgetProvider {
+	currency := upstreamBudgetCurrency(policy.Currency)
+	if currency != UpstreamBudgetCurrencyUSD && (currency != UpstreamBudgetCurrencyCNY || !policy.IsResponses()) {
+		return UpstreamCostReservation{}, ErrUpstreamBudget
+	}
+	if policy.IsResponses() {
 		var ok bool
 		amount, ok = policy.ResponsesCeiling(name)
 		if !ok {
@@ -242,13 +312,13 @@ func ReserveUpstreamModelCost(ctx context.Context, db *gorm.DB, policy UpstreamB
 	if amount <= 0 || amount > MaxUpstreamBudgetMicros {
 		return UpstreamCostReservation{}, ErrUpstreamBudget
 	}
-	r := UpstreamCostReservation{ID: hex.EncodeToString(id[:]), ChannelID: policy.ChannelID, PolicyRevision: policy.Revision, CeilingMicros: amount, State: "held", CreatedAt: time.Now().Unix()}
+	r := UpstreamCostReservation{ID: hex.EncodeToString(id[:]), ChannelID: policy.ChannelID, PolicyRevision: policy.Revision, Currency: policy.Currency, CeilingMicros: amount, State: "held", CreatedAt: time.Now().Unix()}
 	r.RequestID, _ = ctx.Value(common.RequestIdKey).(string)
 	if r.RequestID == "" || len(r.RequestID) > 64 {
 		r.RequestID = common.NewRequestId()
 	}
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if policy.Provider == ResponsesBudgetProvider {
+		if policy.IsResponses() {
 			var current UpstreamBudget
 			if tx.First(&current, "channel_id = ? AND revision = ?", policy.ChannelID, policy.Revision).Error != nil {
 				return ErrUpstreamBudget
@@ -257,7 +327,15 @@ func ReserveUpstreamModelCost(ctx context.Context, db *gorm.DB, policy UpstreamB
 				return ErrUpstreamBudget
 			}
 		}
-		result := tx.Model(&UpstreamBudget{}).Where("channel_id = ? AND enabled = ? AND (reconciliation_frozen = ? OR reconciliation_frozen IS NULL) AND revision = ? AND attempt_ceiling_micros = ? AND ceiling_confirmed = ? AND valid_until > ? AND held_micros <= limit_micros - charged_micros - ?", policy.ChannelID, true, false, policy.Revision, policy.AttemptCeilingMicros, true, time.Now().Unix(), amount).Update("held_micros", gorm.Expr("held_micros + ?", amount))
+		query := tx.Model(&UpstreamBudget{}).Where("channel_id = ? AND enabled = ? AND (reconciliation_frozen = ? OR reconciliation_frozen IS NULL) AND revision = ? AND attempt_ceiling_micros = ? AND ceiling_confirmed = ? AND valid_until > ? AND held_micros <= limit_micros - charged_micros - ?", policy.ChannelID, true, false, policy.Revision, policy.AttemptCeilingMicros, true, time.Now().Unix(), amount)
+		values := map[string]any{"held_micros": gorm.Expr("held_micros + ?", amount)}
+		if currency == UpstreamBudgetCurrencyCNY {
+			// The CNY pilot gets one attempt, even on an error or after
+			// reconciliation brings its monetary exposure below the limit.
+			query = query.Where("(single_attempt_consumed = ? OR single_attempt_consumed IS NULL)", false)
+			values["single_attempt_consumed"], values["enabled"] = true, false
+		}
+		result := upstreamBudgetCurrencyScope(query, currency).Updates(values)
 		if result.Error != nil || result.RowsAffected != 1 {
 			return ErrUpstreamBudget
 		}
@@ -290,7 +368,8 @@ func ChargeUpstreamCeiling(ctx context.Context, db *gorm.DB, id string) error {
 		if update.RowsAffected == 0 {
 			return nil
 		}
-		update = tx.Model(&UpstreamBudget{}).Where("channel_id = ? AND held_micros >= ? AND charged_micros <= ?", r.ChannelID, r.CeilingMicros, int64(math.MaxInt64)-r.CeilingMicros).Updates(map[string]any{"held_micros": gorm.Expr("held_micros - ?", r.CeilingMicros), "charged_micros": gorm.Expr("charged_micros + ?", r.CeilingMicros)})
+		query := tx.Model(&UpstreamBudget{}).Where("channel_id = ? AND held_micros >= ? AND charged_micros <= ?", r.ChannelID, r.CeilingMicros, int64(math.MaxInt64)-r.CeilingMicros)
+		update = upstreamBudgetCurrencyScope(query, upstreamBudgetCurrency(r.Currency)).Updates(map[string]any{"held_micros": gorm.Expr("held_micros - ?", r.CeilingMicros), "charged_micros": gorm.Expr("charged_micros + ?", r.CeilingMicros)})
 		if update.Error != nil || update.RowsAffected != 1 {
 			return ErrUpstreamBudget
 		}
@@ -298,9 +377,13 @@ func ChargeUpstreamCeiling(ctx context.Context, db *gorm.DB, id string) error {
 	})
 }
 
-// Reconciliation is an explicit trusted-operator assertion of supplier cost,
-// not inference from wallet refunds, HTTP status or locally estimated usage.
+// ReconcileUpstreamCost is the legacy USD-only model entry. The HTTP API
+// requires a structured final bill; the CNY pilot has no currency-less path.
 func ReconcileUpstreamCost(ctx context.Context, db *gorm.DB, id string, actual int64, evidence string) error {
+	return reconcileUpstreamCost(ctx, db, id, UpstreamBudgetCurrencyUSD, actual, evidence)
+}
+
+func reconcileUpstreamCost(ctx context.Context, db *gorm.DB, id, currency string, actual int64, evidence string) error {
 	if actual < 0 || actual > MaxUpstreamBudgetMicros || len(evidence) < 8 || len(evidence) > 256 {
 		return ErrUpstreamBudget
 	}
@@ -309,6 +392,9 @@ func ReconcileUpstreamCost(ctx context.Context, db *gorm.DB, id string, actual i
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var r UpstreamCostReservation
 		if err := tx.First(&r, "id = ?", id).Error; err != nil {
+			return ErrUpstreamBudget
+		}
+		if upstreamBudgetCurrency(r.Currency) != currency {
 			return ErrUpstreamBudget
 		}
 		if r.State == "reconciled" || r.State == "reconciled_over_ceiling" {
@@ -343,7 +429,7 @@ func ReconcileUpstreamCost(ctx context.Context, db *gorm.DB, id string, actual i
 		} else {
 			query = query.Where("charged_micros >= ?", r.CeilingMicros)
 		}
-		update = query.Updates(values)
+		update = upstreamBudgetCurrencyScope(query, currency).Updates(values)
 		if update.Error != nil || update.RowsAffected != 1 {
 			return ErrUpstreamBudget
 		}

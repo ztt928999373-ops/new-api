@@ -83,7 +83,7 @@ func ConfigureUpstreamBudget(c *gin.Context) {
 		return
 	}
 	input.ChannelID = id
-	if input.Provider == model.ResponsesBudgetProvider {
+	if input.IsResponses() {
 		if input.Enabled && (!service.ManagedResponsesChannel(&ch) || !slices.Contains(ch.GetModels(), input.Model)) {
 			c.JSON(400, gin.H{"success": false, "code": "UPSTREAM_BUDGET_UNSUPPORTED"})
 			return
@@ -105,7 +105,11 @@ func ConfigureUpstreamBudget(c *gin.Context) {
 		c.JSON(409, gin.H{"success": false, "code": "UPSTREAM_BUDGET_CONFLICT_OR_INVALID"})
 		return
 	}
-	recordManageAudit(c, "upstream_budget.configure", map[string]any{"channel_id": id, "enabled": input.Enabled, "protection": "retained", "revision": input.ExpectedRevision + 1, "limit_micros": input.LimitMicros, "attempt_ceiling_micros": input.AttemptCeilingMicros, "additional_models": len(input.AdditionalModelCeilings), "cost_basis_hash": input.CostBasisHash, "valid_until": input.ValidUntil})
+	currency := input.Currency
+	if currency == "" {
+		currency = model.UpstreamBudgetCurrencyUSD
+	}
+	recordManageAudit(c, "upstream_budget.configure", map[string]any{"channel_id": id, "currency": currency, "enabled": input.Enabled, "protection": "retained", "revision": input.ExpectedRevision + 1, "limit_micros": input.LimitMicros, "attempt_ceiling_micros": input.AttemptCeilingMicros, "additional_models": len(input.AdditionalModelCeilings), "cost_basis_hash": input.CostBasisHash, "valid_until": input.ValidUntil})
 	c.JSON(200, gin.H{"success": true, "protection": "retained", "budget_enabled": input.Enabled})
 }
 
