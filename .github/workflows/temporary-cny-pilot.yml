@@ -1,0 +1,44 @@
+name: Temporary CNY pilot image
+
+on:
+  push:
+    branches:
+      - codex/cny-pilot-publish-20261225
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c
+      - name: Log in to GHCR
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish fixed candidate
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/ztt928999373-ops/suanjie-api:cny-pilot-0b18ad5a8
+          build-args: |
+            SOURCE_REVISION=0b18ad5a821ea85d14e558559061a43a9c206235
+          labels: |
+            org.opencontainers.image.revision=0b18ad5a821ea85d14e558559061a43a9c206235
+            org.opencontainers.image.version=commit-0b18ad5a821ea85d14e558559061a43a9c206235
+            org.opencontainers.image.source=https://github.com/QuantumNous/new-api
+          provenance: false
+          sbom: false
